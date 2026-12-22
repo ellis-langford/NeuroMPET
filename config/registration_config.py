@@ -1,10 +1,5 @@
 NAME = "NeuroMPET"
 PARAMETERS = {
-    "props_fpath": {
-        "type": str,
-        "default": "",
-        "help": "Path to optional properties file containing additional parameters"
-    },
     "input_atlas": {
         "type": str,
         "default": "/app/assets/mni_icbm152_atlas_t1.nii.gz",

@@ -1,0 +1,14 @@
+# Exclude local development files from the Docker build context
+.git
+**/__pycache__
+**/*.py[cod]
+**/.ipynb_checkpoints
+venv
+.env
+.DS_Store
+Thumbs.db
+
+# Exclude complied solver code
+opt/mpet_source_code/*.o
+opt/mpet_source_code/*.mod
+opt/mpet_source_code/MPET3D

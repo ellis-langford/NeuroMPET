@@ -1,26 +1,30 @@
-# Imports
+"""Validate pipeline inputs and stage files for enabled processing steps."""
+
 import os
 import sys
 import shutil
 import glob
+import tempfile
+
 import nibabel as nib
+import numpy as np
+
 
 class Inputs(object):
-    """Class setup"""
+    """Resolve inputs and manage files for the selected pipeline stages."""
+
     def __init__(self, plugin_obj):
+        """Copy the pipeline attributes required for input preparation."""
         # Check all expected attributes are present
-        to_inherit = [
-            "utils",
-            "loggers",
-            "parameters",
-            "base_dir",
-            "log_dir",
-            "input_dir",
-            "interim_dir",
-            "output_dir",
-            "synthseg_env",
-            "region_definitions",
-        ]
+        to_inherit = ["loggers",
+                     "parameters",
+                     "base_dir",
+                     "log_dir",
+                     "input_dir",
+                     "interim_dir",
+                     "output_dir",
+                     "synthseg_env",
+                     "region_definitions"]
 
         # Inherit required attributes from pipeline object
         for attr in to_inherit:
@@ -30,71 +34,94 @@ class Inputs(object):
                 print(f"Attribute Error - {e}")
                 sys.exit(1)
 
-    def check_input_dir(self, input_flag: str, allow_file: bool = False):
+    def resolve_files(self, input_flag: str, extensions: tuple, required: bool = True):
         """
-        Check and clean directory inputs.
+        Resolve one path, a directory, or a list of files.
 
         Parameters:
         ---
-        input_flag (str)    : Command line flag.
-        allow_file (bool)   : If True, a non-directory path is allowed and returns is_dir=False.
+        input_flag (str): Configuration flag.
+        extensions (tuple): Allowed filename extensions.
+        required (bool): Whether the flag must be supplied.
+
+        Returns:
+        ---
+        list: Validated absolute file paths.
         """
-        is_dir = False
+        value = self.parameters.get(input_flag)
+        if not value:
+            if required:
+                self.loggers.errors(f"Required input --{input_flag} has not been provided")
+            return []
 
-        # Check if required input has been provided
-        filepath = self.parameters[input_flag]
-        if not filepath:
-            self.loggers.errors(f"Required input --{input_flag} has not been provided")
-
-        # Check if input is valid
-        elif not os.path.isdir(filepath):
-            if allow_file:
-                return is_dir, filepath
-            self.loggers.errors(f"Input path provided with --{input_flag} does not exist or is not a directory: {filepath}")
-
-        # Check if directory is empty
-        elif len(os.listdir(filepath)) == 0:
-            self.loggers.errors(f"Input path provided with --{input_flag} points to an empty directory")
-
-        # Inputs all ok
+        # Directories can contain ancillary files; select only supported inputs.
+        if isinstance(value, str) and os.path.isdir(value):
+            files = sorted(path for path in glob.glob(os.path.join(value, "**", "*"), recursive=True)
+                           if os.path.isfile(path) and path.lower().endswith(extensions))
         else:
-            is_dir = True
-            return is_dir, filepath
+            files = value if isinstance(value, list) else value.split(",")
+            files = [path.strip() for path in files if path.strip()]
 
-    def check_input_files(self, input_flag: str, ext: str = ".nii.gz"):
+        # Explicit lists must contain valid files with the correct extensions.
+        for path in files:
+            if not os.path.isfile(path) or not path.lower().endswith(extensions):
+                self.loggers.errors(f"Invalid --{input_flag} file: {path}; expected {extensions}")
+        if not files:
+            self.loggers.errors(f"No matching files found for --{input_flag}")
+        return list(dict.fromkeys(os.path.abspath(path) for path in files))
+
+    def copy_input(self, source: str, target: str):
         """
-        Check and clean file inputs.
-        
+        Stage a file, allowing an already staged file to be reused.
+
         Parameters:
         ---
-        input_flag (str)   : Command line flag.
-        ext (str)          : File extension.
+        source (str): Source path.
+        target (str): Staged path.
         """
-        # Check if required input has been provided
-        filepaths = self.parameters[input_flag]
-        if not filepaths:
-            self.loggers.errors(f"Required input --{input_flag} has not been provided")
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        if os.path.exists(target) and os.path.samefile(source, target):
+            return
+        shutil.copy2(source, target)
 
-        # Check comma-separated list of files
-        if "," in filepaths:
-            # Check individual paths
-            paths = filepaths.split(",")
-            for path in paths:
-                if not os.path.isfile(path):
-                    self.loggers.errors(f"Input path provided with --{input_flag} does not exist: {path}")
-            return paths
+    def stage_single(self, flag: str, target: str, extensions: tuple, default=None):
+        """
+        Stage one required file under a consistent name.
 
-        else:
-            # Check if filepath is valid
-            if not os.path.isfile(filepaths):
-                self.loggers.errors(f"Input path provided with --{input_flag} does not exist: {filepaths}")
+        Parameters:
+        ---
+        flag (str): Configuration flag.
+        target (str): Staged path.
+        extensions (tuple): Allowed file extensions.
+        default (str): Optional default input.
+        """
+        files = self.resolve_files(flag, extensions, required=default is None) or [default]
+        if len(files) > 1 and flag in ("solver_labels_file", "labels_file"):
+            files = [path for path in files if os.path.basename(path) == os.path.basename(target)]
+        if len(files) != 1 or not os.path.isfile(files[0]):
+            self.loggers.errors(f"Expected one valid file for --{flag}: {files}")
+        self.copy_input(files[0], target)
 
-            # Check if filepath has the correct extension
-            elif not filepaths.endswith(ext):
-                self.loggers.errors(f"Input path provided with --{input_flag} has the wrong extension: "
-                                    f"expected {ext}, actual {filepaths}")
-            else:
-                return filepaths
+    def stage_group(self, files: list, target: str):
+        """
+        Stage a fresh collection without deleting source files before copying.
+
+        Parameters:
+        ---
+        files (list): Source paths.
+        target (str): Destination directory.
+        """
+        names = [os.path.basename(path) for path in files]
+        if len(names) != len(set(names)):
+            self.loggers.errors(f"Duplicate filenames in inputs for {target}: {names}")
+
+        # Stage before replacing the directory, including when it is the source.
+        with tempfile.TemporaryDirectory(dir=self.input_dir) as staging:
+            for source, name in zip(files, names):
+                shutil.copy2(source, os.path.join(staging, name))
+            if os.path.isdir(target):
+                shutil.rmtree(target)
+            os.replace(staging, target)
 
     def define_paths(self):
         """
@@ -105,63 +132,54 @@ class Inputs(object):
         self.atlas = os.path.join(self.input_dir, "atlas.nii.gz")
 
         # Segmentations
-        self.segmentation_dir = (
-            os.path.join(self.output_dir, "segmentations")
-            if self.parameters["run_cortical_segmentation"]
-            else os.path.join(self.input_dir, "segmentations")
-        )
+        self.segmentation_dir = (os.path.join(self.output_dir, "segmentations")
+                                 if self.parameters["run_cortical_segmentation"]
+                                 else os.path.join(self.input_dir, "segmentations"))
         self.global_mask_file = os.path.join(self.segmentation_dir, "global.nii.gz")
 
         # Surfaces
-        self.surface_dir = (
-            os.path.join(self.output_dir, "surfaces")
-            if self.parameters["run_surface_generation"]
-            else os.path.join(self.input_dir, "surfaces")
-        )
+        self.surface_dir = (os.path.join(self.output_dir, "surfaces")
+                            if self.parameters["run_surface_generation"]
+                            else os.path.join(self.input_dir, "surfaces"))
         self.global_surface_file = os.path.join(self.surface_dir, "global.stl")
 
         # Meshes
-        self.mesh_dir = (
-            os.path.join(self.output_dir, "meshes")
-            if self.parameters["run_mesh_generation"]
-            else os.path.join(self.input_dir, "meshes")
-        )
+        self.mesh_dir = (os.path.join(self.output_dir, "meshes")
+                         if self.parameters["run_mesh_generation"]
+                         else os.path.join(self.input_dir, "meshes"))
         self.mesh_file = os.path.join(self.mesh_dir, "global.vtk")
+        self.mesh_volume_file = None
 
         # Modelling
-        self.modelling_dir = (
-            os.path.join(self.output_dir, "modelling")
-            if self.parameters["run_modelling"]
-            else os.path.join(self.input_dir, "modelling")
-        )
+        self.modelling_dir = (os.path.join(self.output_dir, "modelling")
+                              if self.parameters["run_modelling"]
+                              else os.path.join(self.input_dir, "modelling"))
 
         # Mesh mapping
-        self.labels_dir = (
-            os.path.join(self.output_dir, "labels")
-            if self.parameters["run_mesh_mapping"]
-            else os.path.join(self.input_dir, "labels")
-        )
+        self.labels_dir = (os.path.join(self.output_dir, "labels")
+                           if self.parameters["run_mesh_mapping"]
+                           else os.path.join(self.input_dir, "labels"))
         self.labels_file = (os.path.join(self.labels_dir, "labels.txt"))
         self.solver_labels_file = (os.path.join(self.labels_dir, "solver_labels.txt"))
 
         # Boundary conditions
-        self.bc_file = os.path.join(self.input_dir, "boundary_conditions_per_ml.csv")
+        bc_name = ("boundary_conditions_scaled.csv"
+                   if self.parameters.get("bc_is_scaled") else "boundary_conditions_per_ml.csv")
+        self.bc_file = os.path.join(self.input_dir, bc_name)
 
     def validate_pipeline_steps(self):
         """
         Ensure enabled stages are consecutive with no disabled stage in the middle.
         """
         # Ordered stage flags used to enforce consecutive execution
-        stage_flags = [
-            ("run_preprocessing", self.parameters["run_preprocessing"]),
-            ("run_registration", self.parameters["run_registration"]),
-            ("run_cortical_segmentation", self.parameters["run_cortical_segmentation"]),
-            ("run_surface_generation", self.parameters["run_surface_generation"]),
-            ("run_mesh_generation", self.parameters["run_mesh_generation"]),
-            ("run_mesh_mapping", self.parameters["run_mesh_mapping"]),
-            ("run_modelling", self.parameters["run_modelling"]),
-            ("run_results_processing", self.parameters["run_results_processing"]),
-        ]
+        stage_flags = [("run_preprocessing", self.parameters["run_preprocessing"]),
+                       ("run_registration", self.parameters["run_registration"]),
+                       ("run_cortical_segmentation", self.parameters["run_cortical_segmentation"]),
+                       ("run_surface_generation", self.parameters["run_surface_generation"]),
+                       ("run_mesh_generation", self.parameters["run_mesh_generation"]),
+                       ("run_mesh_mapping", self.parameters["run_mesh_mapping"]),
+                       ("run_modelling", self.parameters["run_modelling"]),
+                       ("run_results_processing", self.parameters["run_results_processing"])]
 
         # Identify active stage span
         true_idx = [i for i, (_, enabled) in enumerate(stage_flags) if enabled]
@@ -175,11 +193,9 @@ class Inputs(object):
                 prev_enabled = stage_flags[idx - 1][0]
                 missing_stage = stage_flags[idx][0]
                 next_enabled = stage_flags[idx + 1][0]
-                self.loggers.errors(
-                    f"Pipeline stages must be consecutive. "
-                    f"Found disabled middle stage --{missing_stage} between "
-                    f"--{prev_enabled} and --{next_enabled}"
-                )
+                self.loggers.errors(f"Pipeline stages must be consecutive. "
+                                    f"Found disabled middle stage --{missing_stage} between "
+                                    f"--{prev_enabled} and --{next_enabled}")
 
     def resolve_regions(self):
         """
@@ -189,11 +205,9 @@ class Inputs(object):
         configured_regions = self.parameters.get("regions", [])
 
         # Build lookup dictionaries for region resolution
-        label_to_region = {
-            definition["region_label"]: region_name
-            for region_name, definition in self.region_definitions.items()
-            if "region_label" in definition
-        }
+        label_to_region = {definition["region_label"]: region_name
+                           for region_name, definition in self.region_definitions.items()
+                           if "region_label" in definition}
         user_input_to_regions = {}
         for region_name, definition in self.region_definitions.items():
             user_input = definition.get("user_input")
@@ -207,16 +221,23 @@ class Inputs(object):
                 base_name_to_regions.setdefault(base_name, []).append(region_name)
 
         def sort_regions(region_names):
-            return sorted(
-                region_names,
-                key=lambda name: {"L": 0, "R": 1}.get(self.region_definitions[name].get("side"), 2),
-            )
+            """
+            Sort regions with left-sided entries first, then right-sided entries, then others.
 
-        single_region_names = {
-            region_name
-            for region_name in self.region_definitions
-            if region_name not in base_name_to_regions
-        }
+            Parameters:
+            ---
+            region_names (list[str]): Region names to order.
+
+            Returns:
+            ---
+            list[str]: Names ordered by left side, right side, then other entries.
+            """
+            return sorted(region_names,
+                          key=lambda name: {"L": 0, "R": 1}.get(self.region_definitions[name].get("side"), 2))
+
+        single_region_names = {region_name
+                               for region_name in self.region_definitions
+                               if region_name not in base_name_to_regions}
 
         # Support comma-separated region lists as well as lists of strings/ints
         if isinstance(configured_regions, str):
@@ -245,11 +266,9 @@ class Inputs(object):
                     self.loggers.errors(f"Unknown region entry: {region}")
 
                 if numeric_region in user_input_to_regions:
-                    side_regions = [
-                        region_name
-                        for region_name in user_input_to_regions[numeric_region]
-                        if self.region_definitions[region_name].get("side") in ("L", "R")
-                    ]
+                    side_regions = [region_name
+                                    for region_name in user_input_to_regions[numeric_region]
+                                    if self.region_definitions[region_name].get("side") in ("L", "R")]
                     resolved_regions = sort_regions(side_regions or user_input_to_regions[numeric_region])
                     region_label = numeric_region
                 elif numeric_region in label_to_region:
@@ -265,18 +284,16 @@ class Inputs(object):
                 if region_name not in self.regions:
                     self.regions.append(region_name)
 
-        required_solver_regions = [
-            "cerebrumGM_L",
-            "cerebrumGM_R",
-            "cerebrumWM_L",
-            "cerebrumWM_R",
-            "cerebellumGM_L",
-            "cerebellumGM_R",
-            "cerebellumWM_L",
-            "cerebellumWM_R",
-            "brainstem_L",
-            "brainstem_R",
-        ]
+        required_solver_regions = ["cerebrumGM_L",
+                                   "cerebrumGM_R",
+                                   "cerebrumWM_L",
+                                   "cerebrumWM_R",
+                                   "cerebellumGM_L",
+                                   "cerebellumGM_R",
+                                   "cerebellumWM_L",
+                                   "cerebellumWM_R",
+                                   "brainstem_L",
+                                   "brainstem_R"]
         for region_name in required_solver_regions:
             if region_name not in self.region_definitions:
                 self.loggers.errors(f"Required solver region is not defined: {region_name}")
@@ -285,270 +302,221 @@ class Inputs(object):
 
         self.parameters["regions"] = self.regions
 
-    def ensure_required_prepared_inputs(self):
+    def stage_mesh(self):
         """
-        Verify required external inputs were staged for the selected start stage.
+        Stage a VTK mesh for mapping, or a prepared BIT/VTK mesh for modelling.
         """
-        # Starting at surface generation requires prepared segmentations
-        if self.parameters["run_surface_generation"] and not self.parameters["run_cortical_segmentation"]:
-            if not glob.glob(os.path.join(self.segmentation_dir, "*.nii*")):
-                self.loggers.errors(
-                    f"Missing prepared segmentation files in {self.segmentation_dir}"
-                )
+        mapping = self.parameters["run_mesh_mapping"]
+        files = self.resolve_files("mesh", (".vtk", ".bit"))
+        # Prefer the prepared solver mesh only when mapping is skipped.
+        eligible = [path for path in files if path.endswith(".bit")] if not mapping else []
+        if not eligible:
+            eligible = [path for path in files if path.endswith(".vtk")]
+        canonical = [path for path in eligible if os.path.basename(path) in ("global.vtk", "global.bit")]
+        selected = canonical or eligible
+        if len(selected) != 1:
+            self.loggers.errors(f"Expected a unique global mesh for --mesh: {selected}")
 
-        # Starting at mesh generation requires prepared surfaces
-        if self.parameters["run_mesh_generation"] and not self.parameters["run_surface_generation"]:
-            if not glob.glob(os.path.join(self.surface_dir, "*.stl")):
-                self.loggers.errors(
-                    f"Missing prepared surface files in {self.surface_dir}"
-                )
+        # Copy the selected global mesh; keep its original cell order.
+        source = selected[0]
+        extension = os.path.splitext(source)[1]
+        self.mesh_file = os.path.join(self.mesh_dir, "global" + extension)
+        self.copy_input(source, self.mesh_file)
+        if extension == ".bit":
+            volume = self.parameters.get("mesh_volume_file") or os.path.join(os.path.dirname(source),
+                                         "global_volume_ml.txt")
+            if os.path.isfile(volume):
+                self.mesh_volume_file = os.path.join(self.mesh_dir, "global_volume_ml.txt")
+                self.copy_input(volume, self.mesh_volume_file)
+            elif self.parameters.get("mesh_volume_file"):
+                self.loggers.errors(f"Mesh volume file does not exist: {volume}")
 
-        # Starting at mesh mapping requires a prepared global mesh and surfaces
-        if self.parameters["run_mesh_mapping"] and not self.parameters["run_mesh_generation"]:
-            if not os.path.isfile(self.mesh_file):
-                self.loggers.errors(
-                    f"Missing prepared global mesh file in {self.mesh_file}"
-                )
-            if not glob.glob(os.path.join(self.surface_dir, "*.stl")):
-                self.loggers.errors(
-                    f"Missing prepared surface files in {self.surface_dir}"
-                )
-
-        # Starting at modelling requires prepared mesh/surfaces/labels
-        if self.parameters["run_modelling"] and not self.parameters["run_mesh_mapping"]:
-            if not os.path.isfile(self.mesh_file):
-                self.loggers.errors(
-                    f"Missing prepared global mesh file in {self.mesh_file}"
-                )
-            for req_surface in ["global", "wholebrain", "ventricles"]:
-                if not glob.glob(os.path.join(self.surface_dir, f"*{req_surface}*.stl")):
-                    self.loggers.errors(
-                        f"Missing required prepared surface (*{req_surface}*.stl) in {self.surface_dir}"
-                    )
-            if not os.path.isfile(self.solver_labels_file):
-                self.loggers.errors(
-                    f"Missing prepared solver label file in {self.solver_labels_file}"
-                )
-            if not os.path.isfile(self.bc_file):
-                self.loggers.errors(
-                    f"Missing prepared boundary condition file in {self.bc_file}"
-                )
-
-        # Starting at results processing requires prepared modelling outputs
-        if self.parameters["run_results_processing"] and not self.parameters["run_modelling"]:
-            timestep = int(self.parameters["results_timestep"])
-            metrics_file = os.path.join(self.modelling_dir, f"outputs_{timestep}.vtu")
-            if not os.path.isfile(metrics_file):
-                self.loggers.errors(
-                    f"Missing prepared modelling output file in {metrics_file}"
-                )
-            if not os.path.isfile(self.input_im):
-                self.loggers.errors(
-                    f"Missing prepared reference image file in {self.input_im}"
-                )
-            global_matches = glob.glob(os.path.join(self.segmentation_dir, "*global*.nii*"))
-            wholebrain_matches = glob.glob(os.path.join(self.segmentation_dir, "*wholebrain*.nii*"))
-            if len(global_matches) > 1:
-                self.loggers.errors(
-                    f"Multiple global segmentation masks matched in {self.segmentation_dir}: {global_matches}"
-                )
-            if len(wholebrain_matches) > 1:
-                self.loggers.errors(
-                    f"Multiple wholebrain segmentation masks matched in {self.segmentation_dir}: {wholebrain_matches}"
-                )
-            if global_matches:
-                self.global_mask_file = global_matches[0]
-            elif wholebrain_matches:
-                self.global_mask_file = wholebrain_matches[0]
-            elif self.parameters["run_surface_generation"] and not self.parameters["run_cortical_segmentation"]:
-                self.loggers.errors(
-                    "A global or wholebrain segmentation must be provided with --segmentations"
-                )
+    def stage_segmentations(self):
+        """
+        Stage binary or multi-label segmentations and their optional JSON mapping.
+        """
+        files = self.resolve_files("segmentations", (".nii", ".nii.gz", ".json", ".txt", ".tsv", ".csv"))
+        # A single JSON in the list can be used as the mapping without a separate flag.
+        explicit_labels = self.parameters.get("segmentation_labels")
+        labels = self.resolve_files("segmentation_labels", (".json",)) if explicit_labels else []
+        if not explicit_labels and not any(os.path.basename(path) == "segmentation_labels.json" for path in files):
+            json_files = [path for path in files if path.endswith(".json")]
+            if len(json_files) == 1:
+                labels = json_files
+            elif len(json_files) > 1:
+                self.loggers.errors("Multiple JSON files supplied; specify --segmentation_labels explicitly")
             else:
-                self.loggers.errors(
-                    "Results processing requires a staged global or wholebrain mask for voxel mapping"
-                )
-            if not os.path.isfile(self.labels_file):
-                self.loggers.errors(
-                    f"Missing prepared detailed region label file in {self.labels_file}"
-                )
-            input_shape = nib.load(self.input_im).shape[:3]
-            global_mask_shape = nib.load(self.global_mask_file).shape[:3]
-            if input_shape != global_mask_shape:
-                self.loggers.errors(
-                    f"Reference image shape {input_shape} does not match global mask shape {global_mask_shape}. "
-                    f"When starting later in the pipeline, --input_im must match the space of the staged mask."
-                )
-            
-    def stage_files_from_flag(self, input_flag: str, output_dir: str, ext: str = ".nii.gz", 
-                              single_file_only: bool = False, output_name: str = None):
-        """
-        Stage inputs from a parameter flag into an output directory.
-        """
-        # Resolve user-provided input value
-        input_value = self.parameters[input_flag]
-
-        # Copy full directory inputs directly
-        if os.path.isdir(input_value):
-            _, input_dir = self.check_input_dir(input_flag)
-            shutil.copytree(input_dir, output_dir)
-            return
-
-        # Validate and copy file inputs
-        files = self.check_input_files(input_flag, ext=ext)
-        if isinstance(files, list) and single_file_only:
-            self.loggers.errors(f"Input --{input_flag} must be a single file or a directory")
-        os.makedirs(output_dir, exist_ok=True)
-
-        # Copy files to output directory, optionally renaming single file inputs
-        if isinstance(files, list):
-            for fpath in files:
-                shutil.copy(fpath, output_dir)
+                # A list of NIfTI paths should also stage its neighbouring label dictionary.
+                candidates = {os.path.realpath(os.path.join(os.path.dirname(path), "segmentation_labels.json"))
+                              for path in files if path.endswith((".nii", ".nii.gz"))}
+                labels = sorted(path for path in candidates if os.path.isfile(path))
+                if len(labels) > 1:
+                    self.loggers.errors("Multiple neighbouring label dictionaries; "
+                                        "specify --segmentation_labels explicitly")
+        if labels:
+            if len(labels) != 1:
+                self.loggers.errors("Expected one --segmentation_labels JSON file")
+            files = ([path for path in files
+                     if os.path.basename(path) != "segmentation_labels.json" and path != labels[0]])
+        # Copy images and optional atlas lookup tables together.
+        if not any(path.endswith((".nii", ".nii.gz")) for path in files):
+            self.loggers.errors("No segmentation images were supplied")
+        if labels:
+            # Stage the mapping separately so its original filename is not important.
+            with tempfile.TemporaryDirectory(dir=self.input_dir) as staging:
+                manifest = os.path.join(staging, "segmentation_labels.json")
+                shutil.copy2(labels[0], manifest)
+                self.stage_group(files + [manifest], self.segmentation_dir)
         else:
-            target_name = output_name if output_name else os.path.basename(files)
-            shutil.copy(files, os.path.join(output_dir, target_name))
-
-    def get_required_external_inputs(self):
-        """
-        Build a list of required external inputs to stage based on enabled pipeline steps.
-
-        Returns:
-        ---
-        list : A list of tuples defining required inputs to stage.
-        """
-        required = []
-
-        # Image and atlas inputs for preprocessing/registration/segmentation starts
-        if any([
-            self.parameters["run_preprocessing"],
-            self.parameters["run_registration"],
-            self.parameters["run_cortical_segmentation"],
-        ]):
-            required.append(("single", "input_im", self.input_im, ".nii.gz", True, None))
-
-        # Atlas input is only required when registration is enabled
-        if self.parameters["run_registration"]:
-            required.append(("single", "input_atlas", self.atlas, ".nii.gz", False, None))
-
-        # Results processing requires a reference image if earlier image stages are not running
-        if self.parameters["run_results_processing"] and not any([
-            self.parameters["run_preprocessing"],
-            self.parameters["run_registration"],
-            self.parameters["run_cortical_segmentation"],
-        ]):
-            required.append(("single", "input_im", self.input_im, ".nii.gz", True, None))
-
-        # Starting at surface generation requires segmentation inputs
-        if self.parameters["run_surface_generation"] and not self.parameters["run_cortical_segmentation"]:
-            required.append(("multi", "segmentations", self.segmentation_dir, ".nii.gz", False, None))
-
-        # Starting at mesh generation requires surface inputs
-        if self.parameters["run_mesh_generation"] and not self.parameters["run_surface_generation"]:
-            required.append(("multi", "surfaces", self.surface_dir, ".stl", False, None))
-
-        # Starting at mesh mapping requires a global mesh + possibly surfaces
-        if self.parameters["run_mesh_mapping"] and not self.parameters["run_mesh_generation"]:
-            required.append(("single", "mesh", self.mesh_file, ".vtk", True, None))
-            if not self.parameters["run_surface_generation"]:
-                required.append(("multi", "surfaces", self.surface_dir, ".stl", False, None))
-
-        # Starting at modelling (without mapping) requires mesh/surfaces/labels
-        if self.parameters["run_modelling"] and not self.parameters["run_mesh_mapping"]:
-            if not self.parameters["run_mesh_generation"]:
-                required.append(("single", "mesh", self.mesh_file, ".vtk", True, None))
-            if not self.parameters["run_surface_generation"]:
-                required.append(("multi", "surfaces", self.surface_dir, ".stl", False, None))
-            required.append(("multi", "solver_labels_file", os.path.dirname(self.solver_labels_file), ".txt", True, "solver_labels.txt"))
-            if self.parameters["run_results_processing"]:
-                required.append(("multi", "labels_file", os.path.dirname(self.labels_file), ".txt", True, "labels.txt"))
-
-        # Starting at results processing requires modelling outputs
-        if self.parameters["run_results_processing"] and not self.parameters["run_modelling"]:
-            required.append(("multi", "modelling_outputs", self.modelling_dir, ".vtu", False, None))
-            if not self.parameters["run_mesh_mapping"]:
-                required.append(("multi", "labels_file", os.path.dirname(self.labels_file), ".txt", True, "labels.txt"))
-            if self.parameters["register_to_mni"]:
-                required.append(("single", "input_atlas", self.atlas, ".nii.gz", False, None))
-        if self.parameters["run_results_processing"] and not self.parameters["run_cortical_segmentation"] and not self.parameters["run_surface_generation"]:
-            required.append(("single", "global_mask", self.global_mask_file, ".nii.gz", True, "global.nii.gz"))
-
-        # Modelling always requires a boundary condition file
-        if self.parameters["run_modelling"]:
-            required.append((
-                "single",
-                "bc_file",
-                self.bc_file,
-                ".csv",
-                False,
-                "/app/assets/boundary_conditions_per_ml.csv",
-            ))
-
-        # Deduplicate while preserving order
-        unique = []
-        seen = set()
-        for item in required:
-            key = (item[0], item[1], item[2])
-            if key not in seen:
-                seen.add(key)
-                unique.append(item)
-        return unique
+            self.stage_group(files, self.segmentation_dir)
 
     def stage_required_external_inputs(self):
         """
-        Stage all externally-required inputs from a requirements loop.
+        Resolve external inputs based on the active consecutive stage span.
         """
-        # Stage each requirement using single-file or multi-file flow
-        for mode, input_flag, target, ext, required, extra in self.get_required_external_inputs():
+        p = self.parameters
+        image_stages = any(p[key] for key in ("run_preprocessing",
+                             "run_registration",
+                             "run_cortical_segmentation"))
+        # Image and atlas are required only by stages which consume them.
+        if image_stages or p["run_results_processing"]:
+            self.stage_single("input_im", self.input_im, (".nii.gz",))
+        if p["run_registration"] or (p["run_results_processing"] and p["register_to_mni"]):
+            self.stage_single("input_atlas", self.atlas, (".nii.gz",), "/app/assets/mni_icbm152_atlas_t1.nii.gz")
 
-            # Single-file staging flow
-            if mode == "single":
-                input_value = self.parameters.get(input_flag, "")
-                if input_value:
-                    source_file = self.check_input_files(input_flag, ext=ext)
-                    if isinstance(source_file, list):
-                        self.loggers.errors(f"Input --{input_flag} must be a single file")
-                elif extra:
-                    source_file = extra
-                elif required:
-                    self.loggers.errors(f"Required input --{input_flag} has not been provided")
-                else:
-                    continue
+        # Starting from external segmentations, surfaces or meshes.
+        if p["run_surface_generation"] and not p["run_cortical_segmentation"]:
+            self.stage_segmentations()
+        if (p["run_mesh_mapping"] or p["run_modelling"]) and not p["run_mesh_generation"]:
+            self.stage_mesh()
+        needs_surfaces = p["run_mesh_generation"] or p["run_mesh_mapping"]
+        needs_surfaces |= p["run_modelling"] and not p["run_mesh_mapping"] and self.mesh_file.endswith(".vtk")
+        if needs_surfaces and not p["run_surface_generation"]:
+            self.stage_group(self.resolve_files("surfaces", (".stl",)), self.surface_dir)
 
-                os.makedirs(os.path.dirname(target), exist_ok=True)
-                shutil.copy(source_file, target)
+        # Modelling accepts a prepared BIT mesh or the original VTK/STL inputs.
+        if p["run_modelling"]:
+            if p.get("bc_is_scaled") and not p.get("bc_file"):
+                self.loggers.errors("--bc_is_scaled requires an explicit --bc_file")
+            if not p["run_mesh_mapping"]:
+                self.stage_single("solver_labels_file", self.solver_labels_file, (".txt",))
+                if self.mesh_file.endswith(".bit") and not p.get("bc_is_scaled") and not self.mesh_volume_file:
+                    self.loggers.errors("A BIT mesh requires global_volume_ml.txt (or --mesh_volume_file), "
+                                        "or an already scaled --bc_file with --bc_is_scaled true")
+            self.stage_single("bc_file", self.bc_file, (".csv",), "/app/assets/boundary_conditions_per_ml.csv")
 
-            # Multi-file & directory staging flow
-            else:
-                self.stage_files_from_flag(
-                    input_flag=input_flag,
-                    output_dir=target,
-                    ext=ext,
-                    single_file_only=required,
-                    output_name=extra,
-                )
+        # Results processing also needs detailed cell labels and a reference mask.
+        if p["run_results_processing"]:
+            if not p["run_mesh_mapping"]:
+                self.stage_single("labels_file", self.labels_file, (".txt",))
+            if not p["run_modelling"]:
+                files = self.resolve_files("modelling_outputs", (".vtu",))
+                final = [path for path in files if os.path.basename(path) == "outputs.vtu"]
+                legacy = ([path for path in files
+                          if os.path.basename(path) == f"outputs_{p['results_timestep']}.vtu"])
+                selected = final or legacy
+                # Explicitly named external final files are accepted; avoid accidentally selecting a
+                # legacy checkpoint.
+                value = p.get("modelling_outputs")
+                if not selected and len(files) == 1 and isinstance(value, str) and os.path.isfile(value):
+                    selected = files if not os.path.basename(files[0]).startswith("outputs_") else []
+                if len(selected) != 1:
+                    self.loggers.errors("Supply a unique outputs.vtu or the requested legacy timestep VTU")
+                self.copy_input(selected[0], os.path.join(self.modelling_dir, "outputs.vtu"))
+            if not p["run_cortical_segmentation"] and not p["run_surface_generation"]:
+                self.stage_single("global_mask", self.global_mask_file, (".nii.gz",))
+                image, mask = nib.load(self.input_im), nib.load(self.global_mask_file)
+                if image.shape != mask.shape or not np.allclose(image.affine, mask.affine, rtol=0, atol=1e-5):
+                    self.loggers.errors("Reference image and global mask must have the same voxel grid")
+
+    def active_interim_dirs(self):
+        """
+        Return the interim directories owned by the enabled stages.
+
+        Returns:
+        ---
+        list: Directory paths for the selected stages.
+        """
+        stages = {"run_preprocessing": "preprocessing", "run_registration": "registration",
+                  "run_cortical_segmentation": "segmentations", "run_surface_generation": "surface_generation",
+                  "run_mesh_generation": "mesh_generation", "run_mesh_mapping": "mesh_mapping",
+                  "run_modelling": "modelling", "run_results_processing": "results_processing"}
+        return [os.path.join(self.interim_dir, name) for flag, name in stages.items() if self.parameters[flag]]
+
+    def clear_active_interims(self):
+        """
+        Remove intermediates belonging to the selected stages only.
+        """
+        for directory in self.active_interim_dirs():
+            if os.path.isdir(directory):
+                shutil.rmtree(directory)
+
+    def reset_active_outputs(self):
+        """
+        Clear outputs only for enabled stages after external inputs are staged.
+        """
+        # Avoid deleting inputs from completed stages when restarting a run.
+        stages = {"run_cortical_segmentation": "segmentations", "run_surface_generation": "surfaces",
+                  "run_mesh_generation": "meshes", "run_mesh_mapping": "labels",
+                  "run_modelling": "modelling", "run_results_processing": "results_plots"}
+        for flag, name in stages.items():
+            directory = os.path.join(self.output_dir, name)
+            if self.parameters[flag] and os.path.isdir(directory):
+                shutil.rmtree(directory)
+        self.clear_active_interims()
+        # A mapping rerun must not leave a prepared solver mesh from older labels.
+        if self.parameters["run_mesh_mapping"] and not self.parameters["run_mesh_generation"]:
+            for name in ("global.bit", "global_volume_ml.txt"):
+                path = os.path.join(self.output_dir, "meshes", name)
+                if os.path.isfile(path):
+                    os.remove(path)
+        if self.parameters["run_cortical_segmentation"]:
+            path = os.path.join(self.log_dir, "segmentation.log")
+            if os.path.isfile(path):
+                os.remove(path)
+
+        # Remove stale summary files only when results are being regenerated.
+        if self.parameters["run_results_processing"]:
+            for name in ("results.csv", "summary.csv"):
+                path = os.path.join(self.output_dir, name)
+                if os.path.isfile(path):
+                    os.remove(path)
 
     def prepare_inputs(self):
         """
-        Begin input preparation.
+        Validate stage configuration and prepare the required inputs.
         """
         self.loggers.plugin_log("Preparing inputs")
-
-        # Define core paths used by the input staging layer
-        self.loggers.verbose_log("Defining paths")
         self.define_paths()
-
-        # Ensure enabled pipeline stages are consecutive
-        self.loggers.verbose_log("Validating pipeline stage configuration")
         self.validate_pipeline_steps()
-
-        # Resolve configured regions once for downstream stages
-        self.loggers.verbose_log("Resolving regions")
         self.resolve_regions()
-
-        # Stage external inputs required by the selected pipeline start point
-        self.loggers.verbose_log("Staging required external inputs")
         self.stage_required_external_inputs()
 
-        # Verify staged inputs exist before running the pipeline
-        self.loggers.verbose_log("Verifying required prepared inputs")
-        self.ensure_required_prepared_inputs()
+        # Check the key external surface dependencies before deleting stage outputs.
+        if self.parameters["run_surface_generation"]:
+            return
+        required = set()
+        if self.parameters["run_mesh_generation"]:
+            required.add("global")
+            if self.parameters["generate_region_meshes"]:
+                required.update(region for region in self.regions if region not in ("global",
+                                                                                    "wholebrain",
+                                                                                    "ventricles"))
+        if self.parameters["run_mesh_mapping"]:
+            required.add("wholebrain")
+            excluded = {"global",
+                        "wholebrain",
+                        "ventricles",
+                        "cerebrum_L",
+                        "cerebrum_R",
+                        "cerebellum_L",
+                        "cerebellum_R",
+                        "brainstem"}
+            required.update(region for region in self.regions if region not in excluded)
+        if (self.parameters["run_modelling"]
+            and (self.parameters["run_mesh_mapping"]
+            or self.mesh_file.endswith(".vtk"))):
+            required.update(("global", "wholebrain", "ventricles"))
+        for region in sorted(required):
+            if not os.path.isfile(os.path.join(self.surface_dir, region + ".stl")):
+                self.loggers.errors(f"Missing required surface: {region}.stl")

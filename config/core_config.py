@@ -15,6 +15,16 @@ PARAMETERS = {
         "default": False,
         "help": "If True, print detailed log messages for debugging purposes (default: False)"
     },
+    "use_gpu": {
+        "type": bool,
+        "default": True,
+        "help": "Use GPU for supported processing stages (default: True)"
+    },
+    "keep_interims": {
+        "type": bool,
+        "default": True,
+        "help": "Retain interim outputs from the selected stages (default: True)"
+    },
     "run_preprocessing": {
         "type": bool,
         "default": True,

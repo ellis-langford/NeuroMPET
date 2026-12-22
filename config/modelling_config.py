@@ -1,25 +1,31 @@
 NAME = "NeuroMPET"
 PARAMETERS = {
-    "props_fpath": {
-        "type": str,
-        "default": "",
-        "help": "Path to optional properties file containing additional parameters"
-    },
     "mesh": {
         "type": str,
+        "allow_list": True,
         "default": "",
-        "help": "Path to global mesh file"
+        "help": "Global mesh file, directory or list of meshes"
     },
     "surfaces": {
         "type": str,
+        "allow_list": True,
         "default": "",
-        "help": "Path to a directory containing all surface files or "
-                + "a list of comma-separated paths to surface files"
+        "help": "Directory, comma-separated paths or JSON list of STL surface files"
     },
     "bc_file": {
         "type": str,
         "default": "",
         "help": "Path to boundary conditions (.csv) file"
+    },
+    "bc_is_scaled": {
+        "type": bool,
+        "default": False,
+        "help": "Boundary conditions already scaled to brain volume; requires an explicit bc_file"
+    },
+    "mesh_volume_file": {
+        "type": str,
+        "default": "",
+        "help": "Optional global_volume_ml.txt for a prepared .bit mesh; otherwise detected beside the mesh"
     },
     "solver_labels_file": {
         "type": str,
@@ -46,6 +52,6 @@ PARAMETERS = {
     "output_timestep_interval": {
         "type": int,
         "default": 100,
-        "help": "Interval between two VTU output files (default: 100)"
+        "help": "Interval between VTU checkpoints (default: 100); only the final VTU is retained on success"
     },
 }

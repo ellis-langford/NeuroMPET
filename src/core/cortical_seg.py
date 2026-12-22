@@ -1,28 +1,37 @@
-# Imports
+"""Run cortical segmentation and generate regional masks."""
+
 import os
 import sys
-import shutil
+import shlex
 import subprocess
+
 import nibabel as nib
 import numpy as np
 import ants
 
+from src.core.segmentation_masks import (BRAINSTEM_LABELS, align_labels, load_region_mask, merge_nextbrain,
+                                         read_label_mapping, same_grid, save_labels, write_label_mapping)
+
 
 class CorticalSeg(object):
-    """Class setup"""
+    """Generate atlas segmentations and required regional masks."""
+
     def __init__(self, plugin_obj):
+        """Initialise segmentation state and copy required pipeline attributes."""
+        self._label_cache = {}
+        self.label_mapping = None
+        self.nextbrain_ids = None
         # Check all expected attributes are present
-        to_inherit = [
-            "loggers",
-            "parameters",
-            "input_dir",
-            "interim_dir",
-            "output_dir",
-            "log_dir",
-            "regions",
-            "region_definitions",
-            "synthseg_env",
-        ]
+        to_inherit = ["loggers",
+                     "parameters",
+                     "input_dir",
+                     "interim_dir",
+                     "output_dir",
+                     "segmentation_dir",
+                     "log_dir",
+                     "regions",
+                     "region_definitions",
+                     "synthseg_env"]
         for attr in to_inherit:
             try:
                 setattr(self, attr, getattr(plugin_obj, attr))
@@ -36,8 +45,7 @@ class CorticalSeg(object):
 
         Returns:
         ---
-        segmentation_regions (list)   : Segmentation regions that must be binarised.
-        split_brainstem (bool)        : True if lateralised brainstem masks are required.
+        tuple[list, bool]: Regions to binarise and whether lateralised brainstem masks are required.
         """
         segmentation_regions = []
         split_brainstem = False
@@ -60,174 +68,114 @@ class CorticalSeg(object):
                 continue
 
             # If region makes up a derived region, add source regions to list of regions to binarise
-            for source_region in region_definition.get("combine_regions", []) + region_definition.get("subtract_regions", []):
+            for source_region in region_definition.get("combine_regions",
+                                                       []) + region_definition.get("subtract_regions",
+                                                       []):
                 source_definition = self.region_definitions.get(source_region)
                 if source_definition is None:
                     self.loggers.errors(f"Unknown source region {source_region} for derived region {region_name}")
                 if source_definition["region_type"] != "segmentation":
-                    self.loggers.errors(
-                        f"Derived region {region_name} depends on non-segmentation source region {source_region}"
-                    )
+                    self.loggers.errors(f"Derived region {region_name} depends on "
+                                        f"non-segmentation source region {source_region}")
                 if source_region not in segmentation_regions:
                     segmentation_regions.append(source_region)
 
         return segmentation_regions, split_brainstem
 
-    def build_synthseg_command(self):
+    def run_command(self, arguments):
         """
-        Build SynthSeg command.
-        """
-        # Define paths and parameters
-        self.synthseg_source = "source $FREESURFER_HOME/SetUpFreeSurfer.sh && "
-        self.synthseg_outdir = os.path.join(self.interim_dir, "synthseg_outputs")
-        os.makedirs(self.synthseg_outdir, exist_ok=True)
-        self.synthseg_output = os.path.join(self.synthseg_outdir, "synthseg_output.nii.gz")
-
-        # Build command
-        self.synthseg_command = f"mri_synthseg --i {self.input_im} --o {self.synthseg_output}"
-        if not self.parameters["use_gpu"]:
-            self.synthseg_command += " --cpu"
-
-    def run_synthseg(self):
-        """
-        Run SynthSeg.
-        """
-        # Define command and log path
-        self.synthseg_log = os.path.join(self.log_dir, "segmentation.log")
-        command = self.synthseg_source + self.synthseg_command
-        self.loggers.verbose_log(f"SynthSeg command: {command}")
-
-        # Run SynthSeg
-        with open(self.synthseg_log, "a") as outfile:
-            synthseg_sub = subprocess.run(
-                ["bash", "-c", command],
-                stdout=outfile,
-                stderr=subprocess.STDOUT,
-                env=self.synthseg_env,
-            )
-
-        # Check if execution was successful
-        if synthseg_sub.returncode != 0:
-            self.loggers.errors(
-                f"SynthSeg execution returned non-zero exit status - "
-                f"please check log file at {self.synthseg_log}"
-            )
-
-        # Check if output file was created
-        if not os.path.exists(self.synthseg_output):
-            self.loggers.errors(
-                f"SynthSeg has not produced a segmentation at {self.synthseg_output} - "
-                f"please check log file at {self.synthseg_log}"
-            )
-        else:
-            self.loggers.verbose_log("SynthSeg execution successful")
-
-    def build_nextbrain_command(self):
-        """
-        Build NextBrain command.
-        """
-        # Define paths and parameters
-        self.nextbrain_source = "source $FREESURFER_HOME/SetUpFreeSurfer.sh && "
-        self.nextbrain_outdir = os.path.join(self.interim_dir, "nextbrain_outputs")
-        os.makedirs(self.nextbrain_outdir, exist_ok=True)
-
-        # FreeSurfer 8.1.0 positional CLI runs both sides in one command.
-        gpu_flag = 1 if self.parameters["use_gpu"] else 0
-        self.nextbrain_command = (
-            f"mri_histo_atlas_segment_fireants {self.input_im} {self.nextbrain_outdir} "
-            f"{gpu_flag} -1"
-        )
-
-    def run_nextbrain(self):
-        """
-        Run NextBrain.
-        """
-        # Define command and log path
-        self.nextbrain_log = os.path.join(self.log_dir, "segmentation.log")
-        command = self.nextbrain_source + self.nextbrain_command
-        self.loggers.verbose_log(f"NextBrain command: {command}")
-
-        # Run NextBrain
-        with open(self.nextbrain_log, "a") as outfile:
-            nextbrain_sub = subprocess.run(
-                ["bash", "-c", command],
-                stdout=outfile,
-                stderr=subprocess.STDOUT,
-                env=self.synthseg_env,
-            )
-
-        # Check if execution was successful
-        if nextbrain_sub.returncode != 0:
-            self.loggers.errors(
-                f"NextBrain execution returned non-zero exit status - "
-                f"please check log file at {self.nextbrain_log}"
-            )
-
-        # Assign side-specific label images for direct L/R NextBrain extraction.
-        self.nextbrain_side_outputs = {
-            "L": os.path.join(self.nextbrain_outdir, "seg.left.nii.gz"),
-            "R": os.path.join(self.nextbrain_outdir, "seg.right.nii.gz"),
-        }
-        for side, side_output in self.nextbrain_side_outputs.items():
-            if not os.path.exists(side_output):
-                self.loggers.errors(
-                    f"NextBrain has not produced the {side} segmentation at {side_output} - "
-                    f"please check log file at {self.nextbrain_log}"
-                )
-
-        self.loggers.verbose_log("NextBrain execution successful")
-
-    def binarise(self, region: str, segmentation_output: str, label_key: str, segmentation_name: str):
-        """
-        Create a binary mask for a segmentation region from an atlas segmentation output.
+        Run a FreeSurfer command with the existing environment and shared log.
 
         Parameters:
         ---
-        region (str)                : Name of the segmentation region to extract.
-        segmentation_output (str)   : Path to the source atlas segmentation.
-        label_key (str)             : Region definition key containing atlas labels.
-        segmentation_name (str)     : Name of the atlas segmentation source.
+        arguments (list[str]): Command name and arguments passed to FreeSurfer.
         """
-        # Define paths
-        bin_out = os.path.join(self.interim_dir, region, f"{region}_bin.nii.gz")
-        os.makedirs(os.path.join(self.interim_dir, region), exist_ok=True)
-        binarise_log = os.path.join(self.log_dir, "segmentation.log")
+        command = 'source "$FREESURFER_HOME/SetUpFreeSurfer.sh" && ' + shlex.join(arguments)
+        self.loggers.verbose_log(f"Segmentation command: {command}")
+        log_path = os.path.join(self.log_dir, "segmentation.log")
+        with open(log_path, "a") as outfile:
+            result = subprocess.run(["bash", "-c", command], stdout=outfile,
+                                    stderr=subprocess.STDOUT, env=self.synthseg_env)
+        if result.returncode != 0:
+            self.loggers.errors(f"{arguments[0]} failed; see {log_path}")
 
-        labels = self.region_definitions.get(region, {}).get(label_key)
-        if not labels:
-            self.loggers.errors(f"No {segmentation_name} labels defined for segmentation region {region}")
+    def load_atlas_output(self, source):
+        """
+        Load integer atlas labels aligned to the input MRI grid.
 
-        label_string = " ".join(str(label) for label in labels)
-        freesurfer_source = "source $FREESURFER_HOME/SetUpFreeSurfer.sh && "
+        Parameters:
+        ---
+        source (str): Atlas output image path.
 
-        # Binarise using mri_binarize
-        with open(binarise_log, "a") as outfile:
-            binarise_sub = subprocess.run(
-                [
-                    "bash",
-                    "-c",
-                    freesurfer_source
-                    + "mri_binarize "
-                    + f"--i {segmentation_output} --match {label_string} --o {bin_out}",
-                ],
-                stdout=outfile,
-                stderr=subprocess.STDOUT,
-                env=self.synthseg_env,
-            )
+        Returns:
+        ---
+        tuple: Integer label data and reference image.
+        """
+        if not os.path.isfile(source):
+            self.loggers.errors(f"Segmentation output not found: {source}")
+        reference = nib.load(self.input_im)
+        image = align_labels(nib.load(source), reference)
+        data = np.asanyarray(image.dataobj)
+        if not np.all(np.isfinite(data)) or not np.all(data == np.rint(data)) or data.min() < 0:
+            self.loggers.errors(f"Non-integer or invalid atlas labels in {source}")
+        # Preserve all original label IDs, including any larger atlas IDs.
+        dtype = np.min_scalar_type(int(data.max()))
+        return data.astype(dtype, copy=False), reference
 
-        # Check if execution was successful
-        if binarise_sub.returncode != 0:
-            self.loggers.errors(
-                f"Binarisation of {region} {segmentation_name} segmentation returned non-zero exit status - "
-                f"please check log file at {binarise_log}"
-            )
+    def run_synthseg(self):
+        """Run SynthSeg and retain only its aligned multi-label segmentation."""
+        output = os.path.join(self.interim_dir, "synthseg.nii.gz")
+        command = ["mri_synthseg", "--i", self.input_im, "--o", output]
+        if not self.parameters["use_gpu"]:
+            command.append("--cpu")
+        self.run_command(command)
+        data, reference = self.load_atlas_output(output)
+        save_labels(data, reference, os.path.join(self.segmentation_dir, "synthseg.nii.gz"), dtype=data.dtype)
 
-        # Check if output file was created
-        if not os.path.exists(bin_out):
-            self.loggers.errors(
-                f"Binarisation of {region} {segmentation_name} segmentation failed - "
-                f"please check log file at {binarise_log}"
-            )
+    def run_nextbrain(self):
+        """Run the bundled NextBrain CLI for both hemispheres."""
+        # The newer CLI uses an explicit side, device and output resolution.
+        # For 1 mm MRI this requests a 1 mm segmentation directly.
+        resolution = str(float(min(nib.load(self.input_im).header.get_zooms()[:3])))
+        device = "cuda" if self.parameters["use_gpu"] else "cpu"
+        outdir = os.path.join(self.interim_dir, "nextbrain")
+        os.makedirs(outdir, exist_ok=True)
+        hemispheres = {}
+        for side in ("left", "right"):
+            # Reuse the same work directory for shared NextBrain/SuperSynth files.
+            command = ["mri_histo_atlas_segment_fireants", "--i", self.input_im,
+                       "--o", outdir, "--side", side, "--mode", "invivo",
+                       "--device", device, "--resolution", resolution]
+            self.run_command(command)
+            hemispheres[side], reference = self.load_atlas_output(os.path.join(outdir, f"seg.{side}.nii.gz"))
+
+        # Consolidate both aligned images into one lossless multi-label image.
+        merged, self.nextbrain_ids = merge_nextbrain(hemispheres["left"], hemispheres["right"])
+        save_labels(merged, reference, os.path.join(self.segmentation_dir, "nextbrain.nii.gz"), dtype=merged.dtype)
+
+    def get_mask(self, region):
+        """
+        Extract a region and fail early if its configured labels are absent.
+
+        Parameters:
+        ---
+        region (str): Region name to extract.
+
+        Returns:
+        ---
+        tuple: Boolean region mask and reference NIfTI image.
+        """
+        try:
+            mask, reference = load_region_mask(region,
+                                               self.segmentation_dir,
+                                               self.region_definitions,
+                                               self._label_cache,
+                                               self.label_mapping)
+        except (FileNotFoundError, ValueError, KeyError) as error:
+            self.loggers.errors(str(error))
+        if not np.any(mask):
+            self.loggers.errors(f"Empty segmentation for {region}; check atlas labels and segmentation log")
+        return mask, reference
 
     def register_mni_atlas(self):
         """
@@ -243,29 +191,26 @@ class CorticalSeg(object):
         atlas_t1 = "/app/assets/mni_icbm152_atlas_t1.nii.gz"
         atlas_labels = "/app/assets/mni_icbm152_CerebrA_atlas_labels.nii.gz"
         atlas_labels_out = os.path.join(self.interim_dir, "mni_icbm152_labels_subjectspace.nii.gz")
-        brainstem_seg = os.path.join(self.interim_dir, "brainstem", "brainstem_bin.nii.gz")
+        brainstem_seg = os.path.join(self.interim_dir, "brainstem_bin.nii.gz")
+        brainstem, reference = self.get_mask("brainstem")
+        save_labels(brainstem, reference, brainstem_seg)
 
         # Register atlas T1 to subject space
-        registration = ants.registration(
-            fixed=ants.image_read(self.input_im),
-            moving=ants.image_read(atlas_t1),
-            type_of_transform="Affine",
-        )
+        registration = ants.registration(fixed=ants.image_read(self.input_im),
+                                         moving=ants.image_read(atlas_t1),
+                                         type_of_transform="Affine",
+                                         outprefix=os.path.join(self.interim_dir, "atlas_registration_"))
 
         # Apply the transform to atlas labels
-        transformed_labels = ants.apply_transforms(
-            fixed=ants.image_read(self.input_im),
-            moving=ants.image_read(atlas_labels),
-            transformlist=[registration["fwdtransforms"][0]],
-            interpolator="nearestNeighbor",
-        )
+        transformed_labels = ants.apply_transforms(fixed=ants.image_read(self.input_im),
+                                                   moving=ants.image_read(atlas_labels),
+                                                   transformlist=[registration["fwdtransforms"][0]],
+                                                   interpolator="nearestNeighbor")
 
         # Resample to match brainstem segmentation space
-        resampled = ants.resample_image_to_target(
-            image=transformed_labels,
-            target=ants.image_read(brainstem_seg),
-            interp_type="nearestNeighbor",
-        )
+        resampled = ants.resample_image_to_target(image=transformed_labels,
+                                                  target=ants.image_read(brainstem_seg),
+                                                  interp_type="nearestNeighbor")
 
         # Save the transformed and resampled atlas labels
         ants.image_write(resampled, atlas_labels_out)
@@ -280,7 +225,7 @@ class CorticalSeg(object):
         Split the binarised brainstem into left and right masks.
         """
         # Load brainstem segmentation
-        brainstem_seg = nib.load(os.path.join(self.interim_dir, "brainstem", "brainstem_bin.nii.gz"))
+        brainstem_seg = nib.load(os.path.join(self.interim_dir, "brainstem_bin.nii.gz"))
         brainstem_data = brainstem_seg.get_fdata().astype(np.uint8)
         affine = brainstem_seg.affine
 
@@ -297,7 +242,7 @@ class CorticalSeg(object):
         left_mask[left_vox] = 1
         right_mask[right_vox] = 1
 
-        # Identify and remaining unassigned voxels
+        # Identify remaining unassigned voxels
         assigned = left_vox | right_vox
         leftovers = mask & (~assigned)
 
@@ -312,56 +257,36 @@ class CorticalSeg(object):
                 else:
                     right_mask[i, j, k] = 1
 
-        # Save left and right brainstem masks
-        left_output = os.path.join(self.interim_dir, "brainstem_L", "brainstem_L_bin.nii.gz")
-        right_output = os.path.join(self.interim_dir, "brainstem_R", "brainstem_R_bin.nii.gz")
-        for file in [left_output, right_output]:
-            _dir = os.path.dirname(file)
-            os.makedirs(_dir, exist_ok=True)
+        # Embed the existing lateralisation into SynthSeg without changing other labels.
+        synthseg_path = os.path.join(self.segmentation_dir, "synthseg.nii.gz")
+        synthseg = nib.load(synthseg_path)
+        original = np.asanyarray(synthseg.dataobj)
+        if not same_grid(synthseg, brainstem_seg) or not np.array_equal(original == 16, mask):
+            self.loggers.errors("Brainstem mask does not match SynthSeg label 16")
+        if np.any(np.isin(original, list(BRAINSTEM_LABELS.values()))):
+            self.loggers.errors("Brainstem labels collide with existing SynthSeg labels")
 
-        nib.save(nib.Nifti1Image(left_mask, affine, brainstem_seg.header), left_output)
-        nib.save(nib.Nifti1Image(right_mask, affine, brainstem_seg.header), right_output)
-
-        # Check outputs
-        if not os.path.exists(left_output):
-            self.loggers.errors("Splitting of brainstem region failed")
-        elif not os.path.exists(right_output):
-            self.loggers.errors("Splitting of brainstem region failed")
+        # Use an integer type large enough for the new IDs and preserve the original grid.
+        dtype = np.min_scalar_type(max(int(original.max()), max(BRAINSTEM_LABELS.values())))
+        data = original.astype(dtype, copy=True)
+        data[left_mask > 0] = BRAINSTEM_LABELS["brainstem_L"]
+        data[right_mask > 0] = BRAINSTEM_LABELS["brainstem_R"]
+        save_labels(data, synthseg, synthseg_path, dtype=dtype)
+        self._label_cache.clear()
 
     def create_global_mask(self):
-        """
-        Create a global binary mask from wholebrain minus ventricles.
-        """
-        # Define paths
-        wholebrain_path = os.path.join(self.interim_dir, "wholebrain", "wholebrain_bin.nii.gz")
-        ventricles_path = os.path.join(self.interim_dir, "ventricles", "ventricles_bin.nii.gz")
-        global_dir = os.path.join(self.interim_dir, "global")
-        global_path = os.path.join(global_dir, "global.nii.gz")
-        os.makedirs(global_dir, exist_ok=True)
-
-        # Load wholebrain and ventricles segmentations, create global mask
-        wholebrain_img = nib.load(wholebrain_path)
-        wholebrain_data = wholebrain_img.get_fdata() > 0
-        ventricles_data = nib.load(ventricles_path).get_fdata() > 0
-        global_data = np.logical_and(wholebrain_data, np.logical_not(ventricles_data)).astype(np.uint8)
-
-        # Save global mask
-        nib.save(
-            nib.Nifti1Image(global_data, wholebrain_img.affine, wholebrain_img.header),
-            global_path,
-        )
-
-        if not os.path.exists(global_path):
-            self.loggers.errors("Creation of global segmentation mask failed")
+        """Save the ventricular and global brain masks required downstream."""
+        wholebrain, reference = self.get_mask("wholebrain")
+        ventricles, _ = self.get_mask("ventricles")
+        save_labels(ventricles, reference, os.path.join(self.segmentation_dir, "ventricles.nii.gz"))
+        save_labels(wholebrain & ~ventricles, reference, os.path.join(self.segmentation_dir, "global.nii.gz"))
 
     def run_cortical_seg(self):
         """
         Run cortical segmentation and generate required binary region masks.
         """
         self.loggers.plugin_log("Running cortical segmentation")
-        # Create interim directory for segmentation outputs
-        self.interim_dir = os.path.join(self.interim_dir, "segmentation")
-        os.makedirs(self.interim_dir, exist_ok=True)
+        os.makedirs(self.segmentation_dir, exist_ok=True)
 
         # Set up paths and parameters for atlas segmentations
         segmentation_regions, split_brainstem = self.resolve_segmentation_regions()
@@ -381,9 +306,8 @@ class CorticalSeg(object):
             elif has_nextbrain_labels:
                 nextbrain_regions.append(region)
             else:
-                self.loggers.errors(
-                    f"Segmentation region {region} must define synthseg_labels or nextbrain_labels"
-                )
+                self.loggers.errors(f"Segmentation region {region} must define "
+                                    f"synthseg_labels or nextbrain_labels")
 
         # Determine input image for atlas segmentation based on which steps have been run
         if self.parameters["run_registration"] or self.parameters["run_preprocessing"]:
@@ -392,45 +316,41 @@ class CorticalSeg(object):
             self.input_im = os.path.join(self.input_dir, "image.nii.gz")
         self.loggers.verbose_log(f"Segmentation input image: {self.input_im}")
 
-        # Run required atlas segmentations
+        # Use a stable interim directory; pipeline cleanup controls retention.
+        self.interim_dir = os.path.join(self.interim_dir, "segmentations")
+        os.makedirs(self.interim_dir, exist_ok=True)
         if synthseg_regions:
-            self.loggers.verbose_log("Running SynthSeg")
-            self.build_synthseg_command()
             self.run_synthseg()
-
         if nextbrain_regions:
-            self.loggers.verbose_log("Running NextBrain")
-            self.build_nextbrain_command()
             self.run_nextbrain()
 
-        # Binarise to extract required regions, and split brainstem if required
-        self.loggers.verbose_log("Creating region binary files")
-        for region in synthseg_regions:
-            self.binarise(region, self.synthseg_output, "synthseg_labels", "SynthSeg")
-        for region in nextbrain_regions:
-            side = self.region_definitions[region].get("side")
-            if side not in self.nextbrain_side_outputs:
-                self.loggers.errors(f"NextBrain region {region} must resolve to side L or R")
-            nextbrain_output = self.nextbrain_side_outputs[side]
-            self.binarise(region, nextbrain_output, "nextbrain_labels", "NextBrain")
-
-        # If lateralised brainstem regions are required, split segmentation
+        # Preserve the existing CerebrA-based brainstem lateralisation.
         if split_brainstem:
-            self.loggers.verbose_log("Registering atlas labels to subject space")
             self.register_mni_atlas()
-
-            self.loggers.verbose_log("Splitting brainstem into L&R")
             self.split_brainstem()
 
-        self.loggers.verbose_log("Creating global segmentation mask")
+        # The mapping is needed for extraction even when atlas retention is disabled.
+        write_label_mapping(self.segmentation_dir, self.region_definitions, split_brainstem, self.nextbrain_ids)
+        self.label_mapping = read_label_mapping(self.segmentation_dir)
         self.create_global_mask()
 
-        # Copy final segmentation outputs to output directory
-        outpath = os.path.join(self.output_dir, "segmentations")
-        os.makedirs(outpath, exist_ok=True)
-        for region in segmentation_regions:
-            shutil.copy(os.path.join(self.interim_dir, region, f"{region}_bin.nii.gz"), outpath)
+        # Optionally write individual masks for compatibility or manual editing.
+        # If multi-label images are disabled, keep the full set of requested masks.
+        retain_labels = self.parameters.get("retain_multilabel_segmentations", True)
+        save_masks = self.parameters.get("save_region_masks", False) or not retain_labels
         if split_brainstem:
-            for region in ["brainstem_L", "brainstem_R"]:
-                shutil.copy(os.path.join(self.interim_dir, region, f"{region}_bin.nii.gz"), outpath)
-        shutil.copy(os.path.join(self.interim_dir, "global", "global.nii.gz"), outpath)
+            segmentation_regions.extend(["brainstem_L", "brainstem_R"])
+        for region in dict.fromkeys(segmentation_regions):
+            if region == "ventricles":
+                continue
+            mask, reference = self.get_mask(region)
+            if save_masks:
+                save_labels(mask, reference, os.path.join(self.segmentation_dir, f"{region}_bin.nii.gz"))
+
+        if not retain_labels:
+            for filename in ("synthseg.nii.gz", "nextbrain.nii.gz", "segmentation_labels.json"):
+                path = os.path.join(self.segmentation_dir, filename)
+                if os.path.isfile(path):
+                    os.remove(path)
+
+        self._label_cache.clear()

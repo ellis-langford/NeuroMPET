@@ -1,8 +1,10 @@
-# Imports
+"""Map regional labels and image-derived scalars onto tetrahedral meshes."""
+
 import os
 import sys
 import glob
 import tempfile
+
 import nibabel as nib
 import numpy as np
 import pyvista as pv
@@ -11,20 +13,21 @@ from scipy.spatial import KDTree
 
 
 class MeshMap(object):
-    """Class setup"""
+    """Assign anatomical labels and scalar values to mesh cells."""
+
     def __init__(self, plugin_obj):
+        """Copy the pipeline attributes required for mesh mapping."""
         # Check all expected attributes are present
-        to_inherit = [
-            "loggers",
-            "parameters",
-            "mesh_dir",
-            "surface_dir",
-            "interim_dir",
-            "output_dir",
-            "log_dir",
-            "regions",
-            "region_definitions",
-        ]
+        to_inherit = ["loggers",
+                     "parameters",
+                     "mesh_dir",
+                     "mesh_file",
+                     "surface_dir",
+                     "interim_dir",
+                     "output_dir",
+                     "log_dir",
+                     "regions",
+                     "region_definitions"]
         for attr in to_inherit:
             try:
                 setattr(self, attr, getattr(plugin_obj, attr))
@@ -44,18 +47,10 @@ class MeshMap(object):
             if region_label is not None and solver_label is not None:
                 self.region_label_to_solver_label[int(region_label)] = int(solver_label)
 
-        # Load global mesh
-        global_matches = [
-            fpath
-            for fpath in glob.glob(os.path.join(self.mesh_dir, "**", "global.vtk"), recursive=True)
-        ]
-        if len(global_matches) == 0:
-            self.loggers.errors(f"File global.vtk does not exist in {self.mesh_dir}")
-        if len(global_matches) > 1:
-            self.loggers.errors(
-                f"Multiple files matched global.vtk in {self.mesh_dir}: {global_matches}"
-            )
-        self.global_mesh = global_matches[0]
+        # Load the staged global mesh selected by the input layer.
+        self.global_mesh = self.mesh_file
+        if not os.path.isfile(self.global_mesh):
+            self.loggers.errors(f"Global mesh does not exist: {self.global_mesh}")
 
         # Load global mesh with meshio, with fallback for unsigned char cell data if needed
         try:
@@ -73,10 +68,8 @@ class MeshMap(object):
                 finally:
                     os.remove(temp_path)
             except Exception as fallback_error:
-                self.loggers.errors(
-                    f"Failed to read mesh file {self.global_mesh}: {e}. "
-                    f"Fallback VTK read also failed: {fallback_error}"
-                )
+                self.loggers.errors(f"Failed to read mesh file {self.global_mesh}: {e}. "
+                                    f"Fallback VTK read also failed: {fallback_error}")
 
         # Extract tetrahedral cell block and node coordinates
         tetra_cells = None
@@ -89,9 +82,8 @@ class MeshMap(object):
                 break
 
         if tetra_cells is None:
-            self.loggers.errors(
-                f"No supported cell block ['tetra', 'tetra10'] found in mesh file {self.global_mesh}"
-            )
+            self.loggers.errors(f"No supported cell block ['tetra', 'tetra10'] "
+                                f"found in mesh file {self.global_mesh}")
 
         # Remap to only used points for efficiency
         used_points, inverse = np.unique(tetra_cells.ravel(), return_inverse=True)
@@ -100,29 +92,25 @@ class MeshMap(object):
         self.global_mesh_tetra_indices = self.global_mesh_cell_indices
 
         # Load region surfaces and prepare mapping candidates, with hierarchy priority for resolving overlaps
-        wholebrain_matches = [
-            fpath
-            for fpath in glob.glob(os.path.join(self.surface_dir, "**", "wholebrain.stl"), recursive=True)
-        ]
+        wholebrain_matches = [fpath
+                              for fpath in glob.glob(os.path.join(self.surface_dir, "**", "wholebrain.stl"),
+                                                     recursive=True)]
         if len(wholebrain_matches) == 0:
             self.loggers.errors(f"File wholebrain.stl does not exist in {self.surface_dir}")
         if len(wholebrain_matches) > 1:
-            self.loggers.errors(
-                f"Multiple files matched wholebrain.stl in {self.surface_dir}: {wholebrain_matches}"
-            )
+            self.loggers.errors(f"Multiple files matched wholebrain.stl in "
+                                f"{self.surface_dir}: {wholebrain_matches}")
         self.wholebrain_surface = wholebrain_matches[0]
 
         # Regions not used in mesh mapping
-        excluded_regions = {
-            "global",
-            "wholebrain",
-            "ventricles",
-            "cerebrum_L",
-            "cerebrum_R",
-            "cerebellum_L",
-            "cerebellum_R",
-            "brainstem",
-        }
+        excluded_regions = {"global",
+                            "wholebrain",
+                            "ventricles",
+                            "cerebrum_L",
+                            "cerebrum_R",
+                            "cerebellum_L",
+                            "cerebellum_R",
+                            "brainstem"}
 
         # Compute global mesh tetrahedra centroids for later classification
         self.mapping_candidates = []
@@ -145,25 +133,19 @@ class MeshMap(object):
             hierarchy_priority = 0 if is_specific_gm else 1
 
             # Find surface file for region
-            surface_matches = [
-                fpath
-                for fpath in glob.glob(os.path.join(self.surface_dir, "**", f"{region}.stl"), recursive=True)
-            ]
+            surface_matches = [fpath
+                               for fpath in glob.glob(os.path.join(self.surface_dir, "**", f"{region}.stl"),
+                                                      recursive=True)]
             if len(surface_matches) == 0:
                 self.loggers.errors(f"File {region}.stl does not exist in {self.surface_dir}")
             if len(surface_matches) > 1:
-                self.loggers.errors(
-                    f"Multiple files matched {region}.stl in {self.surface_dir}: {surface_matches}"
-                )
-            self.mapping_candidates.append(
-                {
-                    "region": region,
-                    "region_label": int(region_label),
-                    "solver_label": int(solver_label),
-                    "hierarchy_priority": hierarchy_priority,
-                    "surface_path": surface_matches[0],
-                }
-            )
+                self.loggers.errors(f"Multiple files matched {region}.stl in "
+                                    f"{self.surface_dir}: {surface_matches}")
+            self.mapping_candidates.append({"region": region,
+                                            "region_label": int(region_label),
+                                            "solver_label": int(solver_label),
+                                            "hierarchy_priority": hierarchy_priority,
+                                            "surface_path": surface_matches[0]})
 
     def classify_tetrahedra(self):
         """
@@ -184,28 +166,20 @@ class MeshMap(object):
             # Compute surface scale for distance scoring, with fallback to small value if bounds are degenerate
             surface_points = np.asarray(region_surface.points, dtype=float)
             bounds = np.asarray(region_surface.bounds, dtype=float)
-            surface_scale = float(
-                np.linalg.norm([
-                    bounds[1] - bounds[0],
-                    bounds[3] - bounds[2],
-                    bounds[5] - bounds[4],
-                ])
-            )
+            surface_scale = float(np.linalg.norm([bounds[1] - bounds[0],
+                                                  bounds[3] - bounds[2],
+                                                  bounds[5] - bounds[4]]))
             if surface_scale <= 0.0:
                 surface_scale = 1e-12
 
             # Store region model information for later classification
-            region_models.append(
-                {
-                    "region": region,
-                    "region_label": candidate["region_label"],
-                    "solver_label": candidate["solver_label"],
-                    "hierarchy_priority": candidate["hierarchy_priority"],
-                    "surface": region_surface,
-                    "tree": KDTree(surface_points),
-                    "scale": surface_scale,
-                }
-            )
+            region_models.append({"region": region,
+                                  "region_label": candidate["region_label"],
+                                  "solver_label": candidate["solver_label"],
+                                  "hierarchy_priority": candidate["hierarchy_priority"],
+                                  "surface": region_surface,
+                                  "tree": KDTree(surface_points),
+                                  "scale": surface_scale})
 
         # Process in chunks to manage memory
         n_cells = len(self.global_mesh_centroids)
@@ -221,15 +195,12 @@ class MeshMap(object):
             # Classify each tetrahedron in chunk against each region surface, applying hierarchy rules for overlaps
             for region_model in region_models:
                 try:
-                    enclosed = pv.PolyData(chunk).select_enclosed_points(
-                        region_model["surface"],
-                        tolerance=0.0,
-                        check_surface=False,
-                    )
+                    enclosed = pv.PolyData(chunk).select_enclosed_points(region_model["surface"],
+                                                                         tolerance=0.0,
+                                                                         check_surface=False)
                 except Exception as e:
-                    self.loggers.errors(
-                        f"Failed to classify tetrahedra against surface {region_model['region']}: {e}"
-                    )
+                    self.loggers.errors(f"Failed to classify tetrahedra against "
+                                        f"surface {region_model['region']}: {e}")
 
                 # Determine which tetrahedra are inside the region surface
                 in_region = np.asarray(enclosed["SelectedPoints"]).astype(bool)
@@ -239,13 +210,9 @@ class MeshMap(object):
                 # For tetrahedra inside the region, compute distance scores to surface and apply hierarchy rules
                 distances, _ = region_model["tree"].query(chunk, k=1)
                 scores = distances / region_model["scale"]
-                better_match = in_region & (
-                    (region_model["hierarchy_priority"] < chunk_priority)
-                    | (
-                        (region_model["hierarchy_priority"] == chunk_priority)
-                        & (scores > chunk_score)
-                    )
-                )
+                better_match = in_region & ((region_model["hierarchy_priority"] < chunk_priority)
+                                            | ((region_model["hierarchy_priority"] == chunk_priority)
+                                               & (scores > chunk_score)))
 
                 # Update labels, priority, and score for better matches
                 chunk_labels[better_match] = region_model["region_label"]
@@ -286,7 +253,7 @@ class MeshMap(object):
         surface_to_mesh_distances, _ = tree_nodes.query(wholebrain_points, k=1)
         surface_tolerance = float(np.percentile(surface_to_mesh_distances, 99))
 
-        # Compute distance from surface whether closer than tolerance
+        # Identify mesh points within the surface-distance tolerance
         node_distances, _ = tree_surface.query(self.global_mesh_node_coords, k=1)
         outer_node_mask = node_distances <= surface_tolerance
         outer_cell_mask = np.any(outer_node_mask[tets], axis=1)
@@ -306,7 +273,7 @@ class MeshMap(object):
         relabel_map[wm_left] = gm_left
         relabel_map[wm_right] = gm_right
 
-        # Count and apply relabeling
+        # Count and apply relabelling
         relabelled_count = 0
         for wm_label, gm_label in relabel_map.items():
             relabel_mask = outer_cell_mask & (cell_labels == wm_label)
@@ -314,9 +281,7 @@ class MeshMap(object):
             cell_labels[relabel_mask] = gm_label
 
         if relabelled_count > 0:
-            self.loggers.verbose_log(
-                f"Relabelled {relabelled_count} outer-surface WM tetrahedra to GM"
-            )
+            self.loggers.verbose_log(f"Relabelled {relabelled_count} outer-surface WM tetrahedra to GM")
 
         # Check for any zero-labelled tetrahedra
         self.region_cell_labels = cell_labels
@@ -329,9 +294,8 @@ class MeshMap(object):
             self.solver_cell_labels[cell_labels == region_label] = solver_label
         if np.any(self.solver_cell_labels == 0):
             missing_labels = sorted({int(label) for label in np.unique(cell_labels[self.solver_cell_labels == 0])})
-            self.loggers.errors(
-                f"Mesh mapping produced tetrahedra with no solver label mapping for region labels {missing_labels}"
-            )
+            self.loggers.errors(f"Mesh mapping produced tetrahedra with no solver "
+                                f"label mapping for region labels {missing_labels}")
 
         # Logging
         unlabelled = int(np.sum(cell_labels == 0))
@@ -350,8 +314,8 @@ class MeshMap(object):
 
         Parameters:
         ---
-        labels (np.ndarray) : Array of region labels for each tetrahedral cell.
-        output_path (str)   : Path to save the output VTK file.
+        labels (np.ndarray): Array of region labels for each tetrahedral cell.
+        output_path (str): Path to save the output VTK file.
         """
         # Find the tetrahedral cell block index in the original mesh data
         tetra_block_index = None
@@ -361,9 +325,8 @@ class MeshMap(object):
                 break
 
         if tetra_block_index is None:
-            self.loggers.errors(
-                f"No supported cell block ['tetra', 'tetra10'] found in mesh file {self.global_mesh}"
-            )
+            self.loggers.errors(f"No supported cell block ['tetra', 'tetra10'] "
+                                f"found in mesh file {self.global_mesh}")
 
         # Create cell data array with labels for the tetrahedral block and zeros for other blocks
         cell_data = []
@@ -392,8 +355,8 @@ class MeshMap(object):
 
         Parameters:
         ---
-        nii_fpath (str)      : Path to the scalar NIfTI volume.
-        scalar_type (str)    : Scalar type name for output file naming.
+        nii_fpath (str): Path to the scalar NIfTI volume.
+        scalar_type (str): Scalar type name for output file naming.
         """
         # Load data from NIfTI
         nii = nib.load(nii_fpath)
@@ -422,13 +385,14 @@ class MeshMap(object):
         # Map scalar values to tetrahedra
         tetra_vals = img[voxel_coords[:, 0], voxel_coords[:, 1], voxel_coords[:, 2]]
 
-        # For any zero-valued voxels, compute the average of the 3x3x3 neighbourhood
+        # For zero-valued voxels, sample the centred 3x3x3 neighbourhood.
+        # Clip at image boundaries and replace zeros with the global non-zero mean.
         zero_indices = np.where(tetra_vals == 0)[0]
         for index in zero_indices:
             x, y, z = voxel_coords[index]
-            xs = np.clip(np.arange(x - 2, x + 1), 0, dim_x - 1)
-            ys = np.clip(np.arange(y - 2, y + 1), 0, dim_y - 1)
-            zs = np.clip(np.arange(z - 2, z + 1), 0, dim_z - 1)
+            xs = np.clip(np.arange(x - 1, x + 2), 0, dim_x - 1)
+            ys = np.clip(np.arange(y - 1, y + 2), 0, dim_y - 1)
+            zs = np.clip(np.arange(z - 1, z + 2), 0, dim_z - 1)
             cube = img[np.ix_(xs, ys, zs)]
             cube_flat = cube.flatten()
             mask_nonzero_cube = cube_flat != 0
@@ -438,9 +402,8 @@ class MeshMap(object):
             if n_nonzero == 0:
                 tetra_vals[index] = average_val
             else:
-                tetra_vals[index] = (
-                    cube_flat[mask_nonzero_cube].mean() * n_nonzero + n_zero * average_val
-                ) / cube_flat.size
+                tetra_vals[index] = (cube_flat[mask_nonzero_cube].mean() * n_nonzero
+                                     + n_zero * average_val) / cube_flat.size
 
         # Write scalar values to output file
         output_file = os.path.join(self.output_dir, f"{scalar_type}_map.txt")
@@ -471,9 +434,13 @@ class MeshMap(object):
         self.loggers.verbose_log("Finalising cell labels for detailed and solver outputs")
         self.finalise_cell_labels()
 
-        self.loggers.verbose_log("Creating VTK meshes with attached region and solver labels for visualisation")
-        self.create_mesh_with_labels(self.region_cell_labels, os.path.join(self.interim_dir, "global_with_region_labels.vtk"))
-        self.create_mesh_with_labels(self.solver_cell_labels, os.path.join(self.interim_dir, "global_with_solver_labels.vtk"))
+        if self.parameters["keep_interims"]:
+            self.loggers.verbose_log("Creating VTK meshes with attached region "
+                                     "and solver labels for visualisation")
+            self.create_mesh_with_labels(self.region_cell_labels,
+                                         os.path.join(self.interim_dir, "global_with_region_labels.vtk"))
+            self.create_mesh_with_labels(self.solver_cell_labels,
+                                         os.path.join(self.interim_dir, "global_with_solver_labels.vtk"))
 
         self.loggers.verbose_log("Writing region label file")
         self.labels_file = os.path.join(self.output_dir, "labels", "labels.txt")

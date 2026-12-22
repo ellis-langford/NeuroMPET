@@ -1,29 +1,41 @@
-# Imports
+"""Generate regional and composite surfaces from segmentation masks."""
+
 import os
 import sys
-import numpy as np
-import nibabel as nib
-import pyvista as pv
-from skimage import measure
-from scipy.ndimage import gaussian_filter, binary_dilation, binary_closing, binary_fill_holes, generate_binary_structure
-from scipy.spatial import KDTree
 from collections import deque
 
+import numpy as np
+import pyvista as pv
+from skimage import measure
+from scipy.ndimage import (gaussian_filter,
+                           binary_dilation,
+                           binary_closing,
+                           binary_fill_holes,
+                           generate_binary_structure)
+from scipy.spatial import KDTree
+
+from src.core.segmentation_masks import (load_region_mask,
+                                         same_grid,
+                                         read_label_mapping,
+                                         save_labels)
+
+
 class SurfaceGen(object):
-    """Class setup"""
+    """Construct and orient surfaces for downstream mesh generation."""
+
     def __init__(self, plugin_obj):
+        """Initialise the label cache and copy required pipeline attributes."""
+        self._label_cache = {}
         # Check all expected attributes are present
-        to_inherit = [
-            "loggers",
-            "parameters",
-            "input_dir",
-            "interim_dir",
-            "output_dir",
-            "log_dir",
-            "segmentation_dir",
-            "regions",
-            "region_definitions",
-        ]
+        to_inherit = ["loggers",
+                     "parameters",
+                     "input_dir",
+                     "interim_dir",
+                     "output_dir",
+                     "log_dir",
+                     "segmentation_dir",
+                     "regions",
+                     "region_definitions"]
         for attr in to_inherit:
             try:
                 setattr(self, attr, getattr(plugin_obj, attr))
@@ -37,11 +49,11 @@ class SurfaceGen(object):
 
         Parameters:
         ---
-        surface (pv.PolyData) : Input surface to reverse face winding.
+        surface (pv.PolyData): Input surface to reverse face winding.
 
         Returns:
         ---
-        pv.PolyData : Surface with reversed face winding.
+        pv.PolyData: Surface with reversed face winding.
         """
         # Create array of reversed faces
         flipped = surface.copy()
@@ -73,23 +85,21 @@ class SurfaceGen(object):
 
         Parameters:
         ---
-        surface (pv.PolyData) : Input surface to orient.
-        prefer_inward (bool)  : Whether to prefer inward-facing or outward-facing normals.
+        surface (pv.PolyData): Input surface to orient.
+        prefer_inward (bool): Whether to prefer inward-facing or outward-facing normals.
 
         Returns:
         ---
-        pv.PolyData : Surface with enforced consistent orientation.
+        pv.PolyData: Surface with enforced consistent orientation.
         """
         oriented = surface.triangulate().clean()
 
         # Compute normals
-        oriented = oriented.compute_normals(
-            cell_normals=True,
-            point_normals=True,
-            consistent_normals=True,
-            auto_orient_normals=True,
-            inplace=False,
-        )
+        oriented = oriented.compute_normals(cell_normals=True,
+                                            point_normals=True,
+                                            consistent_normals=True,
+                                            auto_orient_normals=True,
+                                            inplace=False)
 
         # If no faces/cells, return original surface
         if oriented.n_cells == 0:
@@ -102,7 +112,8 @@ class SurfaceGen(object):
         radial = np.asarray(centres, dtype=float) - centre  # Compute radial vectors from centre to cell centres
         valid = np.linalg.norm(radial, axis=1) > 1e-12  # Avoid division by zero
 
-        # Compute mean dot product between normals and radial vectors to determine if surface is overall inward or outward facing
+        # Compute mean dot product between normals and radial vectors to determine if surface is
+        # overall inward or outward facing
         if np.any(valid):
             # Positive score, consistent normal with radial vectors (outward), negative (inward)
             orientation_score = float(np.mean(np.einsum("ij,ij->i", normals[valid], radial[valid])))
@@ -112,29 +123,30 @@ class SurfaceGen(object):
             # Flip the surface
             if should_flip:
                 oriented = self.reverse_face_winding(oriented)
-                oriented = oriented.compute_normals(
-                    cell_normals=True,
-                    point_normals=True,
-                    consistent_normals=True,
-                    auto_orient_normals=False,
-                    inplace=False,
-                )
+                oriented = oriented.compute_normals(cell_normals=True,
+                                                    point_normals=True,
+                                                    consistent_normals=True,
+                                                    auto_orient_normals=False,
+                                                    inplace=False)
 
         return oriented.clean()
 
-    def segmentation_to_surface(self, segmentation: np.ndarray, affine: np.ndarray, smooth_sigma: float = 0.7) -> pv.PolyData:
+    def segmentation_to_surface(self,
+                                segmentation: np.ndarray,
+                                affine: np.ndarray,
+                                smooth_sigma: float = 0.7) -> pv.PolyData:
         """
         Convert a binary segmentation to a PyVista surface.
 
         Parameters:
         ---
-        segmentation (array)      : Binary segmentation data.
-        affine (array)            : Affine matrix for the segmentation.
-        smooth_sigma (float)      : Smoothing value to apply.
+        segmentation (np.ndarray): Binary segmentation data.
+        affine (np.ndarray): Affine matrix for the segmentation.
+        smooth_sigma (float): Smoothing value to apply.
 
         Returns:
         ---
-        pv.PolyData : Generated surface from the segmentation.
+        pv.PolyData: Generated surface from the segmentation.
         """
         # Apply Gaussian smoothing to reduce small holes/gaps before marching cubes
         data = gaussian_filter(segmentation.astype(float), sigma=smooth_sigma)
@@ -159,32 +171,32 @@ class SurfaceGen(object):
         surface = pv.PolyData(verts_world, faces_pv)
         surface = surface.connectivity(extraction_mode='largest')  # Remove disconnected pieces
         surface = surface.clean()  # Remove duplicates and degenerate faces
-        
+
         return surface
 
-    def resolve_segmentation_path(self, region: str) -> str:
+    def load_region_mask(self, region: str):
         """
-        Resolve the exact staged segmentation file path for a region.
+        Extract a region directly from its multi-label or binary segmentation.
 
         Parameters:
         ---
-        region (str)   : Region name to resolve.
+        region (str): Region name to extract.
 
         Returns:
         ---
-        str : Resolved file path for the region's segmentation.
+        tuple: Boolean region mask and reference NIfTI image.
         """
-        seg_path = os.path.join(self.segmentation_dir, f"{region}_bin.nii.gz")
-        fallback_seg_path = os.path.join(self.segmentation_dir, f"{region}.nii.gz")
-
-        if os.path.isfile(seg_path):
-            return seg_path
-        if os.path.isfile(fallback_seg_path):
-            return fallback_seg_path
-
-        self.loggers.errors(
-            f"A segmentation for {region} must be provided at {seg_path} or {fallback_seg_path}"
-        )
+        try:
+            mask, reference = load_region_mask(region,
+                                               self.segmentation_dir,
+                                               self.region_definitions,
+                                               self._label_cache,
+                                               self.label_mapping)
+            if not np.any(mask):
+                self.loggers.errors(f"Empty segmentation for {region}")
+            return mask, reference
+        except (FileNotFoundError, ValueError, KeyError) as error:
+            self.loggers.errors(str(error))
 
     def generate_combined_surface(self, outer_region: str, inner_region: str,
                                   output_prefix: str, save_component_surfaces: bool = True):
@@ -197,51 +209,55 @@ class SurfaceGen(object):
 
         Parameters:
         ---
-        outer_region (str)                : Region to use as outer surface.
-        inner_region (str)                : Region to use as inner surface to subtract from outer.
-        output_prefix (str)               : Prefix for output surface file.
-        save_component_surfaces (bool)    : Whether to save the individual component surfaces.
+        outer_region (str): Region to use as outer surface.
+        inner_region (str): Region to use as inner surface to subtract from outer.
+        output_prefix (str): Prefix for output surface file.
+        save_component_surfaces (bool): Whether to save the individual component surfaces.
         """
         self.loggers.verbose_log(f"Generating combined surface {output_prefix} from "
                                  f"outer={outer_region} and inner={inner_region}")
 
         # Load outer region
-        outer_bin = self.resolve_segmentation_path(outer_region)
-        outer_nii = nib.load(outer_bin)
-        outer_data = outer_nii.get_fdata().astype(bool)
+        outer_data, outer_nii = self.load_region_mask(outer_region)
         outer_affine = outer_nii.affine
 
         # Load inner region
-        inner_bin = self.resolve_segmentation_path(inner_region)
-        inner_nii = nib.load(inner_bin)
-        inner_data = inner_nii.get_fdata().astype(bool)
-        
+        inner_data, inner_nii = self.load_region_mask(inner_region)
+        if not same_grid(outer_nii, inner_nii):
+            self.loggers.errors(f"Segmentation grids differ for {outer_region} and {inner_region}")
+
         # Remove inner region oversegmentation
         inner_data = inner_data & outer_data
-        
+
         # Fill holes in outer region
         visited = np.zeros_like(outer_data, dtype=bool)  # Create a mask of visited voxels
         # Initialise queue with the 8 corners of the volume
         q = deque()
         shape = outer_data.shape
-        corners = [(0,0,0), (0,0,shape[2]-1), (0,shape[1]-1,0), (0,shape[1]-1,shape[2]-1),
-                   (shape[0]-1,0,0), (shape[0]-1,0,shape[2]-1), (shape[0]-1,shape[1]-1,0), (shape[0]-1,shape[1]-1,shape[2]-1)]
+        corners = [(0, 0, 0),
+                   (0, 0, shape[2] - 1),
+                   (0, shape[1] - 1, 0),
+                   (0, shape[1] - 1, shape[2] - 1),
+                   (shape[0] - 1, 0, 0),
+                   (shape[0] - 1, 0, shape[2] - 1),
+                   (shape[0] - 1, shape[1] - 1, 0),
+                   (shape[0] - 1, shape[1] - 1, shape[2] - 1)]
         for c in corners:
             if not outer_data[c]:
                 q.append(c)
                 visited[c] = True
-        
+
         # 6-connectivity flood-fill
-        neighbours = [(1,0,0), (-1,0,0), (0,1,0), (0,-1,0), (0,0,1), (0,0,-1)]
+        neighbours = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
         while q:
             x, y, z = q.popleft()
             for dx, dy, dz in neighbours:
-                nx, ny, nz = x+dx, y+dy, z+dz
+                nx, ny, nz = x + dx, y + dy, z + dz
                 if 0 <= nx < shape[0] and 0 <= ny < shape[1] and 0 <= nz < shape[2]:
-                    if not outer_data[nx,ny,nz] and not visited[nx,ny,nz]:
-                        visited[nx,ny,nz] = True
-                        q.append((nx,ny,nz))
-        
+                    if not outer_data[nx, ny, nz] and not visited[nx, ny, nz]:
+                        visited[nx, ny, nz] = True
+                        q.append((nx, ny, nz))
+
         # All voxels not reachable from outside are interior holes
         interior_holes = (~visited) & (~outer_data)
         outer_data[interior_holes] = True  # Fill them
@@ -270,25 +286,25 @@ class SurfaceGen(object):
         pad = 1
         outer_data = np.pad(outer_data, pad, mode="constant", constant_values=False)
         inner_data = np.pad(inner_data, pad, mode="constant", constant_values=False)
-    
+
         outer_affine = outer_affine.copy()
         outer_affine[:3, 3] -= pad * np.diag(outer_affine)[:3]
 
         # Generate surfaces
         outer_surf = self.segmentation_to_surface(outer_data, outer_affine)
         inner_surf = self.segmentation_to_surface(inner_data, outer_affine)
-        
+
         # Check for overlaps and fix at surface level
         tolerance = 0.1
         max_iter = 5
         tree = KDTree(outer_surf.points)
         dists, idx = tree.query(inner_surf.points)
-        
-        if np.any(dists < tolerance):    
+
+        if np.any(dists < tolerance):
             # Ensure normals exist
             if outer_surf.point_normals is None:
                 outer_surf.compute_normals(cell_normals=False, point_normals=True, inplace=True)
-    
+
             iteration = 0
             while iteration < max_iter:
                 # Find closest cortical points to ventricle points
@@ -297,20 +313,20 @@ class SurfaceGen(object):
                 distances, idx = tree.query(inner_points)
                 distances = np.array(distances)
                 idx = np.array(idx)
-                
+
                 # Identify points that are too close
                 touching_mask = distances < tolerance
                 if not np.any(touching_mask):
                     # No overlaps left
                     break
-                
+
                 # Compute minimal displacement
                 displacement = (tolerance - distances[touching_mask])[:, np.newaxis]
                 normals = outer_surf.point_normals[idx[touching_mask]]
                 outer_surf.points[idx[touching_mask]] += normals * displacement
-                
+
                 iteration += 1
-            
+
             # Check again for overlaps
             tree = KDTree(outer_surf.points)
             distances, _ = tree.query(inner_surf.points)
@@ -319,10 +335,8 @@ class SurfaceGen(object):
 
         # Final watertightness surface repair
         if not outer_surf.is_manifold:
-            outer_surf = outer_surf.clean(
-                tolerance=1e-6,
-                inplace=False,
-            )
+            outer_surf = outer_surf.clean(tolerance=1e-6,
+                                          inplace=False)
 
         # Check watertight
         if not outer_surf.is_all_triangles:
@@ -361,18 +375,15 @@ class SurfaceGen(object):
 
         Parameters:
         ---
-        region (str)   : Region to generate a surface for.
+        region (str): Region to generate a surface for.
         """
         self.loggers.verbose_log(f"Generating standalone surface for {region}")
 
         # Load data
-        bin_data = self.resolve_segmentation_path(region)
-        region_nii = nib.load(bin_data)
-        data = region_nii.get_fdata()
+        mask, region_nii = self.load_region_mask(region)
         affine = region_nii.affine
 
         # Pre-fix binary mask to reduce tiny holes/gaps before marching cubes
-        mask = data.astype(bool)
         struct26 = generate_binary_structure(3, 2)
         mask = binary_closing(mask, structure=struct26, iterations=1)
         mask = binary_fill_holes(mask)
@@ -399,10 +410,8 @@ class SurfaceGen(object):
 
         # Check for watertightness and manifoldness
         if not surface.is_manifold or surface.n_open_edges > 0:
-            self.loggers.errors(
-                f"Surface generation failed for {region} - not watertight/manifold "
-                f"(is_manifold={surface.is_manifold}, open_edges={surface.n_open_edges})"
-            )
+            self.loggers.errors(f"Surface generation failed for {region} - not watertight/manifold "
+                                f"(is_manifold={surface.is_manifold}, open_edges={surface.n_open_edges})")
 
         # Save surface
         outpath = os.path.join(self.output_dir, "surfaces", f"{region}.stl")
@@ -418,10 +427,30 @@ class SurfaceGen(object):
         """
         self.loggers.plugin_log("Generating surface files")
 
-        # Directories            
+        # Directories
         self.interim_dir = os.path.join(self.interim_dir, "surface_generation")
         os.makedirs(self.interim_dir, exist_ok=True)
         os.makedirs(os.path.join(self.output_dir, "surfaces"), exist_ok=True)
+
+        # Read the supplied label mapping, or use the built-in atlas labels.
+        try:
+            self.label_mapping = read_label_mapping(self.segmentation_dir)
+        except (ValueError, OSError) as error:
+            self.loggers.errors(str(error))
+
+        # Refresh the global mask after any manual edits to the ventricles.
+        wholebrain, reference = self.load_region_mask("wholebrain")
+        ventricles, vent_reference = self.load_region_mask("ventricles")
+        if not same_grid(reference, vent_reference):
+            self.loggers.errors("Wholebrain and ventricles segmentations must share the same voxel grid")
+        save_labels(wholebrain & ~ventricles, reference, os.path.join(self.segmentation_dir, "global.nii.gz"))
+        if not self.parameters["run_cortical_segmentation"]:
+            # Expose the refreshed mask with final outputs for later results processing.
+            output_seg_dir = os.path.join(self.output_dir, "segmentations")
+            os.makedirs(output_seg_dir, exist_ok=True)
+            save_labels(wholebrain & ~ventricles, reference, os.path.join(output_seg_dir, "global.nii.gz"))
+            save_labels(ventricles, vent_reference, os.path.join(output_seg_dir, "ventricles.nii.gz"))
+        del wholebrain, ventricles, reference, vent_reference
 
         # Regions
         requested_regions = self.regions
@@ -455,23 +484,22 @@ class SurfaceGen(object):
             combine_regions = region_definition.get("combine_regions", [])
             subtract_regions = region_definition.get("subtract_regions", [])
             if len(combine_regions) != 1 or len(subtract_regions) != 1:
-                self.loggers.errors(
-                    f"Derived surface region {region} must define exactly one combine region and one subtract region"
-                )
+                self.loggers.errors(f"Derived surface region {region} must define "
+                                    f"exactly one combine region and one subtract region")
 
             outer_region = combine_regions[0]
             inner_region = subtract_regions[0]
             save_component_surfaces = region == "global"
 
             self.loggers.verbose_log(f"Generating derived combined surface for {region}")
-            self.generate_combined_surface(
-                outer_region=outer_region,
-                inner_region=inner_region,
-                output_prefix=region,
-                save_component_surfaces=save_component_surfaces,
-            )
+            self.generate_combined_surface(outer_region=outer_region,
+                                           inner_region=inner_region,
+                                           output_prefix=region,
+                                           save_component_surfaces=save_component_surfaces)
 
             # Log generated regions
             generated_regions.add(region)
             if save_component_surfaces:
                 generated_regions.update({outer_region, inner_region})
+
+        self._label_cache.clear()

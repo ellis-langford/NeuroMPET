@@ -1,25 +1,27 @@
-# Imports
+"""Generate tetrahedral meshes from regional surfaces."""
+
 import os
 import sys
 import glob
 import shutil
+
 import numpy as np
 import pyvista as pv
 import pytetwild
 
 
 class MeshGen(object):
-    """Class setup"""
+    """Generate regional meshes and control the global tetrahedral count."""
+
     def __init__(self, plugin_obj):
+        """Copy the pipeline attributes required for mesh generation."""
         # Check all expected attributes are present
-        to_inherit = [
-            "loggers",
-            "parameters",
-            "interim_dir",
-            "output_dir",
-            "surface_dir",
-            "regions",
-        ]
+        to_inherit = ["loggers",
+                     "parameters",
+                     "interim_dir",
+                     "output_dir",
+                     "surface_dir",
+                     "regions"]
         for attr in to_inherit:
             try:
                 setattr(self, attr, getattr(plugin_obj, attr))
@@ -33,11 +35,11 @@ class MeshGen(object):
 
         Parameters:
         ---
-        tet_mesh (pv.UnstructuredGrid) : The mesh to count tetrahedra in.
+        tet_mesh (pv.UnstructuredGrid): The mesh to count tetrahedra in.
 
         Returns:
         ---
-        int : The number of tetrahedral cells in the mesh.
+        int: The number of tetrahedral cells in the mesh.
         """
         # Check if 'celltypes' exists and is not empty
         celltypes = getattr(tet_mesh, "celltypes", None)
@@ -60,61 +62,53 @@ class MeshGen(object):
 
         Parameters:
         ---
-        region (str)   : Region name to resolve.
+        region (str): Region name to resolve.
 
         Returns:
         ---
-        str : File path to the region STL surface.
+        str: File path to the region STL surface.
         """
         # Find matching STL file for the region
-        matches = glob.glob(
-            os.path.join(self.surface_dir, "**", f"{region}.stl"),
-            recursive=True,
-        )
+        matches = glob.glob(os.path.join(self.surface_dir, "**", f"{region}.stl"),
+                            recursive=True)
 
         # Check for no matches or multiple matches
         if len(matches) == 0:
-            self.loggers.errors(
-                f"Surface file {region}.stl does not exist in {self.surface_dir}"
-            )
+            self.loggers.errors(f"Surface file {region}.stl does not exist in {self.surface_dir}")
 
         if len(matches) > 1:
-            self.loggers.errors(
-                f"Multiple surface files matched {region}.stl in {self.surface_dir}: {matches}"
-            )
+            self.loggers.errors(f"Multiple surface files matched {region}.stl in {self.surface_dir}: {matches}")
 
         return matches[0]
 
-    def generate_mesh(
-        self,
-        stl_file: str,
-        outpath: str = None,
-        edge_length_abs: float = 2.0,
-        edge_length_fac: float = 0.05,
-        epsilon: float = 1e-3,
-        optimise: bool = True,
-        coarsen: bool = False,
-        simplify: bool = True,
-        num_threads: int = 0,
-    ) -> pv.UnstructuredGrid:
+    def generate_mesh(self,
+                      stl_file: str,
+                      outpath: str = None,
+                      edge_length_abs: float = 2.0,
+                      edge_length_fac: float = 0.05,
+                      epsilon: float = 1e-3,
+                      optimise: bool = True,
+                      coarsen: bool = False,
+                      simplify: bool = True,
+                      num_threads: int = 0) -> pv.UnstructuredGrid:
         """
         Generate a tetrahedral mesh from an STL surface.
 
         Parameters:
         ---
-        stl_file (str)          : Path to the input STL surface.
-        outpath (str)           : Optional path to save the generated mesh.
-        edge_length_abs (float) : Absolute target tetrahedral edge length.
-        edge_length_fac (float) : Relative target edge length as a fraction of bounding-box diagonal.
-        epsilon (float)         : Envelope size relative to bounding-box diagonal.
-        optimise (bool)         : If True, optimise the generated mesh.
-        coarsen (bool)          : If True, coarsen the generated mesh where possible.
-        simplify (bool)         : If True, simplify the input surface before meshing.
-        num_threads (int)       : Number of threads to use. Zero uses all available cores.
+        stl_file (str): Path to the input STL surface.
+        outpath (str): Optional path to save the generated mesh.
+        edge_length_abs (float): Absolute target tetrahedral edge length.
+        edge_length_fac (float): Relative target edge length as a fraction of bounding-box diagonal.
+        epsilon (float): Envelope size relative to bounding-box diagonal.
+        optimise (bool): If True, optimise the generated mesh.
+        coarsen (bool): If True, coarsen the generated mesh where possible.
+        simplify (bool): If True, simplify the input surface before meshing.
+        num_threads (int): Number of threads to use. Zero uses all available cores.
 
         Returns:
         ---
-        pv.UnstructuredGrid : The generated tetrahedral mesh.
+        pv.UnstructuredGrid: The generated tetrahedral mesh.
         """
         # Mesh generation
         try:
@@ -124,16 +118,14 @@ class MeshGen(object):
                 self.loggers.errors(f"No cells found in {stl_file}")
 
             # Tetrahedralise with pytetwild
-            tet = pytetwild.tetrahedralize_pv(
-                surf,
-                edge_length_abs=edge_length_abs,
-                edge_length_fac=edge_length_fac,
-                epsilon=epsilon,
-                optimize=optimise,
-                simplify=simplify,
-                coarsen=coarsen,
-                num_threads=num_threads,
-            )
+            tet = pytetwild.tetrahedralize_pv(surf,
+                                              edge_length_abs=edge_length_abs,
+                                              edge_length_fac=edge_length_fac,
+                                              epsilon=epsilon,
+                                              optimize=optimise,
+                                              simplify=simplify,
+                                              coarsen=coarsen,
+                                              num_threads=num_threads)
         except Exception as e:
             self.loggers.errors(f"Mesh generation failed for {stl_file}: {e}")
 
@@ -153,12 +145,12 @@ class MeshGen(object):
 
         Parameters:
         ---
-        stl_file (str)   : Path to the global STL surface.
+        stl_file (str): Path to the global STL surface.
 
         Returns:
         ---
-        tuple[pv.UnstructuredGrid, float, int] : The generated global mesh, the selected edge length, 
-                                                 and the final tetrahedral count.
+        tuple[pv.UnstructuredGrid, float, int]: The generated global mesh, the selected edge length,
+                                                and the final tetrahedral count.
         """
         # Get target element count and tolerance from parameters
         target_tets = int(self.parameters["target_global_elements"])
@@ -173,17 +165,11 @@ class MeshGen(object):
 
         # Iteratively adjust edge length to find a mesh with element count within bounds
         for attempt in range(1, max_iters + 1):
-            self.loggers.verbose_log(
-                f"Global meshing iteration {attempt}"
-            )
-            tet = self.generate_mesh(
-                stl_file=stl_file,
-                edge_length_abs=edge_length_abs,
-            )
+            self.loggers.verbose_log(f"Global meshing iteration {attempt}")
+            tet = self.generate_mesh(stl_file=stl_file,
+                                     edge_length_abs=edge_length_abs)
             n_tets = self.count_tetrahedra(tet)
-            self.loggers.verbose_log(
-                f"Global mesh tetrahedra={n_tets}"
-            )
+            self.loggers.verbose_log(f"Global mesh tetrahedra={n_tets}")
 
             # Check if the number of tetrahedra is within the specified bounds
             if lower_bound <= n_tets <= upper_bound:
@@ -196,10 +182,8 @@ class MeshGen(object):
                 edge_length_abs = max(min_edge_length_abs, edge_length_abs - 0.1)
 
         # If we exhaust all attempts without finding a suitable mesh, log an error
-        self.loggers.errors(
-            "Unable to generate a global mesh within tolerance after "
-            f"{max_iters} attempts"
-        )
+        self.loggers.errors("Unable to generate a global mesh within tolerance after "
+                            f"{max_iters} attempts")
 
     def run_mesh_gen(self):
         """
@@ -216,9 +200,7 @@ class MeshGen(object):
         self.loggers.plugin_log("Generating global mesh")
         global_surface_fpath = self.resolve_surface_path("global")
         global_mesh_outpath = os.path.join(self.mesh_dir, "global.vtk")
-        self.global_mesh, selected_edge_length_abs, _ = self.generate_global_mesh_with_search(
-            stl_file=global_surface_fpath,
-        )
+        self.global_mesh, selected_edge_length_abs, _ = self.generate_global_mesh_with_search(stl_file=global_surface_fpath)
         try:
             self.global_mesh.save(global_mesh_outpath)
         except Exception as e:
@@ -227,19 +209,15 @@ class MeshGen(object):
         # Generate region meshes
         if self.parameters["generate_region_meshes"]:
             self.loggers.plugin_log("Generating region meshes")
-            regions = [
-                region for region in self.regions
-                if region not in ["global", "wholebrain", "ventricles"]
-            ]
+            regions = [region for region in self.regions
+                       if region not in ["global", "wholebrain", "ventricles"]]
             for region in regions:
                 surface_path = self.resolve_surface_path(region)
                 outpath = os.path.join(self.mesh_dir, f"{region}.vtk")
                 self.loggers.verbose_log(f"Generating mesh file for {region}")
-                self.generate_mesh(
-                    stl_file=surface_path,
-                    outpath=outpath,
-                    edge_length_abs=selected_edge_length_abs,
-                )
+                self.generate_mesh(stl_file=surface_path,
+                                   outpath=outpath,
+                                   edge_length_abs=selected_edge_length_abs)
                 if not os.path.isfile(outpath):
                     self.loggers.errors(f"Regional mesh file not produced for {region}")
 

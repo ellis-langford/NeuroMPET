@@ -1,26 +1,36 @@
 {
-"verbose": false,
-"run_preprocessing": true,
-"run_registration": true,
-"run_cortical_segmentation": true,
-"run_surface_generation": true,
-"run_mesh_generation": true,
-"run_mesh_mapping": true,
-"run_modelling": true,
-
-"regions": [6, 7, 8, 9, 11, 12, 15, 16, 17, 18],
-
-"reset_origin": true,
-"normalise_intensities": true,
-"rescale_max": 1000,
-"n4_bias_correct": true,
-
-"input_atlas": "",
-"reg_type": "Rigid",
-
-"adjust_outer_labels": false,
-
-"timestep_size": 0.1,
-"timestep_count": 10,
-"timestep_interval": 100
+    "verbose": false,
+    "run_preprocessing": true,
+    "run_registration": true,
+    "run_cortical_segmentation": true,
+    "run_surface_generation": true,
+    "run_mesh_generation": true,
+    "run_mesh_mapping": true,
+    "run_modelling": true,
+    "regions": [
+        6,
+        7,
+        8,
+        9,
+        11,
+        12,
+        15,
+        16,
+        17,
+        18
+    ],
+    "reset_origin": true,
+    "normalise_intensities": true,
+    "rescale_max": 1000,
+    "n4_bias_correct": true,
+    "input_atlas": "",
+    "reg_type": "Rigid",
+    "timestep_size": 0.1,
+    "use_gpu": false,
+    "keep_interims": true,
+    "run_results_processing": true,
+    "waveform_timesteps": 10,
+    "num_waveforms": 50,
+    "retain_multilabel_segmentations": true,
+    "save_region_masks": false
 }

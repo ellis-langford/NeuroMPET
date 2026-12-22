@@ -1,15 +1,10 @@
 NAME = "NeuroMPET"
 PARAMETERS = {
-    "props_fpath": {
-        "type": str,
-        "default": "",
-        "help": "Path to optional properties file containing additional parameters"
-    },
     "surfaces": {
         "type": str,
+        "allow_list": True,
         "default": "",
-        "help": "Path to a directory containing all surface files or "
-                + "a list of comma-separated paths to surface files"
+        "help": "Directory, comma-separated paths or JSON list of STL surface files"
     },
     "target_global_elements": {
         "type": int,

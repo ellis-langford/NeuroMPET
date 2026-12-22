@@ -41,10 +41,10 @@ To run the NeuroMPET pipeline successfully, please ensure the following requirem
 
 To install the necessary components for NeuroMPET, please follow the steps below:
 
-► Either, pull the docker image from GitHub container registry:
+► Either, pull the Docker image (once published):
 
   ```bash
-  docker pull ghcr.io/ellis-langford/neuro_mpet:v2
+  docker pull elangford/phd:neuro_mpet_v3
   ```
 
 ► Or clone the code from the GitHub repo and build image yourself:
@@ -52,13 +52,30 @@ To install the necessary components for NeuroMPET, please follow the steps below
   ```bash
   git clone https://github.com/ellis-langford/NeuroMPET.git
   cd NeuroMPET
-  docker build -t ghcr.io/ellis-langford/neuro_mpet:v2 .
+  # Supply the authorised MPET source and FreeSurfer licence locally.
+  # One-time: populate requirements.txt from the reference environment.
+  python3 tools/freeze_requirements.py
+  docker build -t elangford/phd:neuro_mpet_v3 .
   ```
   
+The complete Python environment is stored in `requirements.txt` (including pip,
+JupyterLab and transitive dependencies). The one-time export above reads the
+existing `elangford/phd:neuro_mpet_v2` image only to recover exact installed
+versions; the v3 Docker build itself does not use that image. Alternatively, if
+you already have a pip freeze export, run
+`python3 tools/freeze_requirements.py --freeze-file requirements.lock.txt`.
+Commit the resulting `requirements.txt`; subsequent builds need only the Docker
+build command. If versions differ from the current direct pins, the helper
+reports the mismatch without replacing the file.
+
+The active configuration and logging helpers are included locally in `src/utils.py`. The Dockerfile
+does not clone ImageUtils. Their implementation and licence are retained from
+the supplied repository.
+
 ► Launch a docker container from the NeuroMPET docker image:
   
   ```bash
-  docker run -it -v /path/to/data:/path/to/data ghcr.io/ellis-langford/neuro_mpet:v2 bash
+  docker run -it -v /path/to/data:/path/to/data elangford/phd:neuro_mpet_v3 bash
   ```
 
 ► Edit the example properties file to suit your requirements:
@@ -78,6 +95,12 @@ To install the necessary components for NeuroMPET, please follow the steps below
   ```bash
   python3.10 /app/src/main.py --input_im /path/to/input_image.nii.gz --props_fpath /path/to/properties_file.json
   ```
+
+## Modular execution
+
+Enable one stage or a consecutive range of stages in the properties JSON. Supply only the external inputs needed by that range; stages inside the range consume the outputs of preceding stages automatically. Completed stages outside the range are preserved when restarting in the same subject directory. Rerunning an enabled stage replaces its previous generated outputs. See [MODULAR_PIPELINE.md](MODULAR_PIPELINE.md) for exact restart examples and the stage input/output contract.
+
+Core options: `use_gpu` (default `false`) and `keep_interims` (default `true`). Set `keep_interims` to `false` to remove interims for the enabled stages after successful execution; final outputs and logs remain. The default modelling run still performs 50 waveforms of 10 timesteps each.
 
 ## Pipeline Modules & Options
 `Preprocessing`<br>
@@ -111,27 +134,33 @@ To install the necessary components for NeuroMPET, please follow the steps below
    > *--input_im*: path to input NIfTI image<br>
 
 ► Other Parameters:<br>
-   > *--use_gpu*: run SynthSeg using GPU (default: False)<br>
+   > *--use_gpu* (core option): run SynthSeg and NextBrain using GPU (default: False)<br>
+   > *--retain_multilabel_segmentations*: retain atlas label images (default: true)<br>
+   > *--save_region_masks*: also save requested individual binary masks (default: false)<br>
+
+The default output is `synthseg.nii.gz`, `nextbrain.nii.gz` when NextBrain is needed, `segmentation_labels.json`, `ventricles.nii.gz` and `global.nii.gz`. Brainstem lateralisation is stored in SynthSeg as labels 16001 (left) and 16002 (right), replacing label 16 when lateralisation is required. NextBrain preserves each original hemisphere mask in one 3D image using distinct label IDs, including separate IDs for overlapping label pairs. All are on the segmentation input MRI grid. The generated `segmentation_labels.json` contains one entry per region (e.g. `"hippocampus_L": {"source": "synthseg", "labels": [17]}`); the IDs are the actual voxel labels in the saved atlas, not NeuroMPET mesh or solver labels. Individual regional masks are extracted in memory. If multi-label retention is disabled, required binary masks are saved automatically. NextBrain and registration interims use `interim_outputs/segmentations`; retention is controlled by `keep_interims`. Logs remain available.
 
 ***
 `Ventricular Segmentation`<br>
 ► Manual refinement of SynthSeg mask with ITK-SNAP<br>
 ► Currently, the ventricle segmentations produced by SynthSeg are disjointed and require manual fixing<br>
 ► Future work will implement improved ventricular segmentation to remove this manual step<br>
+► Edit `outputs/segmentations/ventricles.nii.gz`, then restart at surface generation using the segmentation directory. The binary ventricular mask takes precedence over atlas labels and the global mask is refreshed automatically.<br>
 
 ***
 `Surface Generation`<br>
 ► surface_generation.py<br>
 ► Executed with the *--run_surface_generation* flag<br>
 ► Inputs:<br>
-   > *--segmentations*: a folder or comma-separated list of NIfTI binary segmentation files<br>
+   > *--segmentations*: a folder, comma-separated paths or JSON list of multi-label images, label JSON and/or legacy binary masks<br>
+   > *--segmentation_labels* (optional): a region-to-source label mapping JSON (automatically included if found beside the supplied images)<br>
 
 ***
 `Mesh Generation`<br>
 ► mesh_generation.py<br>
 ► Executed with the *--run_mesh_generation* flag<br>
 ► Inputs:<br>
-   > *--surfaces*: a folder or comma-separated list of .stl surface files<br>
+   > *--surfaces*: a folder, comma-separated paths or JSON list of .stl surface files<br>
 
 ► Other Parameters:<br>
    > *--target_global_elements*: target tetrahedral element count for the global mesh (default: 2_500_000)<br>
@@ -144,16 +173,18 @@ To install the necessary components for NeuroMPET, please follow the steps below
 ► mesh_map.py<br>
 ► Executed with the *--run_mesh_mapping* flag<br>
 ► Inputs:<br>
-   > *--mesh*: path to a global .vtk mesh file<br>
-   > *--surfaces*: a folder or comma-separated list of .stl surface files<br>
+   > *--mesh*: global .vtk file, folder or list of meshes containing the global mesh<br>
+   > *--surfaces*: a folder, comma-separated paths or JSON list of .stl surface files<br>
 
 ***
 `MPET Solver`<br>
 ► solver.py<br>
 ► Executed with the *--run_modelling* flag<br>
 ► Inputs:<br>
-   > *--mesh*: path to a global .vtk mesh file<br>
-   > *--surfaces*: a folder or comma-separated list containing a wholebrain.stl and ventricles.stl file to be used in creation of .bit file<br>
+   > *--mesh*: prepared `global.bit` (with `global_volume_ml.txt` beside it) or the original global .vtk mesh<br>
+   > *--surfaces*: required only for a .vtk mesh, containing global.stl, wholebrain.stl and ventricles.stl<br>
+   > *--mesh_volume_file* (optional): override the automatically detected volume metadata file<br>
+   > *--bc_is_scaled*: true only if an explicitly provided BC file is already scaled to the brain volume<br>
    > *--solver_labels_file*: path to a solver ROI label .txt file<br>
    > *--bc_file* (optional): path to a boundary condition .csv file<br>
 
@@ -161,20 +192,20 @@ To install the necessary components for NeuroMPET, please follow the steps below
    > *--timestep_size*: size of timestep (default: 0.1)<br>
    > *--waveform_timesteps*: number of time steps per boundary condition waveform (default: 10)<br>
    > *--num_waveforms*: number of total boundary condition waveforms to use to ensure steady-state reached (default: 50)<br>
-   > *--output_timestep_interval*: interval between two VTU output files (default: 100)<br>
+   > *--output_timestep_interval*: interval between VTU checkpoints (default: 100). On successful completion, the final numbered VTU is renamed `outputs.vtu` and earlier numbered files are deleted. Failed solves retain the checkpoints.<br>
 
 ***
 `Results Processing`<br>
 ► results_processing.py<br>
 ► Executed with the *--run_results_processing* flag<br>
 ► Inputs:<br>
-   > *--modelling_outputs*: a folder containing modelling .vtu output files<br>
+   > *--modelling_outputs*: final `outputs.vtu`, a folder or list containing the final modelling output<br>
    > *--input_im*: input image in the same space as the global mask<br>
    > *--global_mask*: path to a global binary mask<br>
    > *--labels_file*: path to a detailed ROI region-label .txt file used for region-wise results processing<br>
 
 ► Other Parameters:<br>
-   > *--results_timestep*: solver timestep to use for results processing (default: 500)<br>
+   > *--results_timestep*: legacy numbered VTU fallback timestep only (default: 500)<br>
    > *--volume_weighted_results*: compute regional results using tetrahedral volume weighting (default: true)<br>
    > *--register_to_mni*: register the final image and result NIfTI files to the MNI atlas (default: false)<br>
    > *--results_max_dist_mm*: maximum voxel-to-mesh distance to use in generation of NIfTI maps (default: 3.0)<br>
@@ -190,18 +221,23 @@ Output directory
 ├── interim_outputs
 │   ├── preprocessing
 │   ├── registration
-│   ├── segmentation
+│   ├── segmentations
 │   ├── surface_generation
 │   ├── mesh_generation
 │   ├── mesh_mapping
-│   └── modelling
+│   ├── modelling
+│   └── results_processing
 ├── outputs
 │   ├── image.nii.gz
 │   ├── segmentations
 │   ├── surfaces
 │   ├── meshes
+│   │   ├── global.vtk
+│   │   ├── global.bit
+│   │   └── global_volume_ml.txt
 │   ├── labels
 │   ├── modelling
+│   │   └── outputs.vtu
 │   ├── results.csv
 │   ├── summary.csv
 │   └── results_plots
@@ -231,3 +267,7 @@ The following papers should be cited when this code is used:
    A multiple-network poroelastic model for biological systems and application to subject-specific modelling of cerebral fluid transport.<br>
    International Journal of Engineering Science, 147:103204.<br>
 ```
+
+### FreeSurfer and NextBrain
+
+The Dockerfile installs stable FreeSurfer 8.2.0 for Ubuntu 22.04 and its bundled NextBrain code. The August 2025 SuperSynth model is used internally by NextBrain; NeuroMPET still invokes SynthSeg for the regions previously assigned to SynthSeg. Both CPU and NVIDIA GPU execution are supported by the configuration; GPU execution requires passing GPU access into the container. NextBrain is requested at the input MRI voxel size (normally 1 mm), and label images are resampled using nearest-neighbour interpolation only if their grid differs. A new segmentation release or resolution may change surfaces, mesh labels and research outputs; test before cohort use.

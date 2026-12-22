@@ -1,13 +1,13 @@
 NAME = "NeuroMPET"
 PARAMETERS = {
-    "props_fpath": {
-        "type": str,
-        "default": "",
-        "help": "Path to optional properties file containing additional parameters"
+    "retain_multilabel_segmentations": {
+        "type": bool,
+        "default": True,
+        "help": "Retain multi-label atlas images (default: True); if False, retain required binary masks instead"
     },
-    "use_gpu": {
+    "save_region_masks": {
         "type": bool,
         "default": False,
-        "help": "If True, GPU is used to run atlas segmentations (default: False)"
+        "help": "Also save individual binary masks (default: False); global and ventricles are always saved"
     },
 }

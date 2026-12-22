@@ -1,14 +1,14 @@
 NAME = "NeuroMPET"
 PARAMETERS = {
-    "props_fpath": {
-        "type": str,
-        "default": "",
-        "help": "Path to optional properties file containing additional parameters"
-    },
     "segmentations": {
         "type": str,
+        "allow_list": True,
         "default": "",
-        "help": "Path to a directory containing all segmentation files or "
-                + "a list of comma-separated paths to segmentation files"
+        "help": "Directory, comma-separated paths or JSON list of segmentation images and optional label JSON"
+    },
+    "segmentation_labels": {
+        "type": str,
+        "default": "",
+        "help": "Optional JSON mapping region names to source filenames and label IDs"
     }
 }

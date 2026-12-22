@@ -1,4 +1,4 @@
-# Ignore pycache
+# Ignore Python bytecode and cache directories
 __pycache__/
 *.py[cod]
 
@@ -9,11 +9,11 @@ __pycache__/
 venv/
 .env/
 
-# Ignore system files
+# Ignore editor configuration and operating-system files
+.vscode/
 .DS_Store
 Thumbs.db
 
-# Ignore utils code
-src/utils/
+# Local restricted files (not for public Git)
 assets/fs_license.txt
 opt/mpet_source_code/

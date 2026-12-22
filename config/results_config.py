@@ -1,14 +1,10 @@
 NAME = "NeuroMPET"
 PARAMETERS = {
-    "props_fpath": {
-        "type": str,
-        "default": "",
-        "help": "Path to optional properties file containing additional parameters"
-    },
     "modelling_outputs": {
         "type": str,
+        "allow_list": True,
         "default": "",
-        "help": "Path to a directory containing modelling VTU output files"
+        "help": "Final outputs.vtu file, directory or list of modelling outputs"
     },
     "global_mask": {
         "type": str,
@@ -23,7 +19,7 @@ PARAMETERS = {
     "results_timestep": {
         "type": int,
         "default": 500,
-        "help": "Solver timestep to use for results processing (default: 500)"
+        "help": "Numbered VTU timestep for legacy modelling outputs only (default: 500)"
     },
     "volume_weighted_results": {
         "type": bool,
